@@ -40,13 +40,142 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
         stdout.contains(&project_root),
         "stdout should name project root {project_root}: {stdout}"
     );
-    for forbidden in ["discovered", "provider call", "generated", "indexed"] {
+    assert!(
+        stdout.contains("source discovery completed"),
+        "stdout should report discovery completion: {stdout}"
+    );
+    assert!(
+        stdout.contains("0 recognized source/text files discovered"),
+        "empty project should report zero discovered sources: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider, header, and directory-index phases not run"),
+        "stdout should avoid claiming future phases: {stdout}"
+    );
+    for forbidden in ["provider call", "generated", "indexed"] {
         assert!(
             !stdout.to_lowercase().contains(forbidden),
             "startup output must not claim future work `{forbidden}`: {stdout}"
         );
     }
     assert_no_header_files(project.path());
+}
+
+#[test]
+fn index_with_valid_config_reports_discovered_source_count_without_listing_secrets_or_outputs() {
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), valid_config_without_parallelism());
+    write_project_file(
+        project.path(),
+        ".gitignore",
+        "ignored.rs\nignored-dir/\n*.log\n",
+    );
+    write_project_file(project.path(), ".ignore", "ignored-by-ignore.txt\n");
+    write_project_file(project.path(), "README.md", "project docs\n");
+    write_project_file(project.path(), "src/main.rs", "fn main() {}\n");
+    write_project_file(project.path(), "notes.txt", "operator notes\n");
+    write_project_file(project.path(), "ignored.rs", "must not be read\n");
+    write_project_file(project.path(), "ignored-dir/lib.rs", "must not be read\n");
+    write_project_file(
+        project.path(),
+        "ignored-by-ignore.txt",
+        "must not be read\n",
+    );
+    write_project_file(project.path(), "debug.log", "must not be read\n");
+    write_project_file(project.path(), "index.h.md", "generated root\n");
+    write_project_file(project.path(), "docs/index.h.md", "generated nested\n");
+    write_project_file(project.path(), "src/main.rs.h.md", "generated multi-dot\n");
+
+    let output = kuusi()
+        .arg("index")
+        .env("HOME", home.path())
+        .current_dir(project.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty())
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("stdout should be UTF-8");
+
+    assert!(
+        stdout.contains("3 recognized source/text files discovered"),
+        "stdout should report only recognized non-ignored sources: {stdout}"
+    );
+    assert!(
+        stdout.contains("source discovery completed"),
+        "stdout should report discovery completion: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider, header, and directory-index phases not run"),
+        "stdout should avoid claiming future phases: {stdout}"
+    );
+    for forbidden in [
+        FAKE_SECRET,
+        "project docs",
+        "fn main",
+        "operator notes",
+        "must not be read",
+        "generated root",
+        "README.md",
+        "src/main.rs",
+        "notes.txt",
+    ] {
+        assert!(
+            !stdout.contains(forbidden),
+            "stdout must stay count-level and safe; leaked `{forbidden}` in {stdout}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn index_routes_discovery_read_errors_to_stderr_without_source_contents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), valid_config_without_parallelism());
+    write_project_file(
+        project.path(),
+        "unreadable.rs",
+        "must not leak from unreadable source\n",
+    );
+    let unreadable_path = project.path().join("unreadable.rs");
+    let mut permissions = fs::metadata(&unreadable_path)
+        .expect("unreadable fixture metadata should exist")
+        .permissions();
+    permissions.set_mode(0o000);
+    fs::set_permissions(&unreadable_path, permissions)
+        .expect("unreadable fixture permissions should be set");
+
+    let output = run_index_failure(&home, &project);
+
+    assert!(
+        output.stdout.is_empty(),
+        "stdout should be empty on discovery failure: {}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stderr
+            .contains("failed to read source file for BLAKE3 hashing"),
+        "stderr should identify discovery read operation: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("unreadable.rs"),
+        "stderr should include safe file path context: {}",
+        output.stderr
+    );
+    assert!(
+        !output
+            .stderr
+            .contains("must not leak from unreadable source"),
+        "stderr must not leak unreadable source contents: {}",
+        output.stderr
+    );
 }
 
 #[test]
@@ -262,6 +391,14 @@ fn write_default_config(home: &Path, contents: &str) {
     fs::write(path, contents).expect("config fixture should be written");
 }
 
+fn write_project_file(project: &Path, relative_path: &str, contents: &str) {
+    let path = project.join(relative_path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("project fixture parent should be created");
+    }
+    fs::write(path, contents).expect("project fixture should be written");
+}
+
 fn default_config_path(home: &Path) -> std::path::PathBuf {
     home.join(".config/kuusi/config.json")
 }
@@ -292,17 +429,26 @@ fn assert_no_secret_leak(output: &CommandOutput) {
 }
 
 fn assert_no_header_files(project: &Path) {
-    let entries = fs::read_dir(project).expect("project directory should be readable");
-    let header_files = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "h.md")
-        })
-        .map(|entry| entry.path().display().to_string())
-        .collect::<Vec<_>>();
+    let mut stack = vec![project.to_path_buf()];
+    let mut header_files = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("project directory should be readable") {
+            let entry = entry.expect("project directory entry should be readable");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|file_name| file_name.to_str())
+                .is_some_and(|file_name| file_name == "index.h.md" || file_name.ends_with(".h.md"))
+            {
+                header_files.push(path.display().to_string());
+            }
+        }
+    }
 
     assert!(
         header_files.is_empty(),

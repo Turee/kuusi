@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::{
     config::{default_config_path, load_config_from_path},
+    discovery::{discover_sources, SourceFile},
     KuusiError, Result,
 };
 
@@ -37,6 +38,13 @@ pub struct CliOutput {
 pub struct IndexStartupStatus {
     pub project_root: PathBuf,
     pub config_path: PathBuf,
+    pub source_files: Vec<SourceFile>,
+}
+
+impl IndexStartupStatus {
+    pub fn discovered_source_count(&self) -> usize {
+        self.source_files.len()
+    }
 }
 
 pub fn run(cli: Cli) -> Result<CliOutput> {
@@ -55,17 +63,20 @@ pub fn run_index() -> Result<IndexStartupStatus> {
     let _config = load_config_from_path(&config_path)?;
     let project_root =
         std::env::current_dir().map_err(|source| KuusiError::ProjectRootUnavailable { source })?;
+    let source_files = discover_sources(&project_root)?;
 
     Ok(IndexStartupStatus {
         project_root,
         config_path,
+        source_files,
     })
 }
 
 fn format_index_status(status: &IndexStartupStatus) -> String {
     format!(
-        "kuusi index startup complete: configuration loaded from {}; project root is {}\n",
+        "kuusi index startup complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider, header, and directory-index phases not run\n",
         status.config_path.display(),
-        status.project_root.display()
+        status.project_root.display(),
+        status.discovered_source_count()
     )
 }
