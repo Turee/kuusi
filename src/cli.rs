@@ -355,7 +355,7 @@ fn generate_directory_indexes(
             Err(error) => {
                 blocked_directories.insert(directory.clone());
                 failures.push(IndexWorkFailure::new(
-                    "directory-child-read",
+                    "generated-read",
                     relative_output_path,
                     safe_error_message(project_root, provider, &error),
                 ));
@@ -377,7 +377,7 @@ fn generate_directory_indexes(
             Err(error) => {
                 blocked_directories.insert(directory.clone());
                 failures.push(IndexWorkFailure::new(
-                    "directory-read",
+                    "generated-read",
                     relative_output_path,
                     safe_error_message(project_root, provider, &error),
                 ));
@@ -427,7 +427,7 @@ fn generate_directory_indexes(
         ) {
             blocked_directories.insert(directory.clone());
             failures.push(IndexWorkFailure::new(
-                "directory-write",
+                "generated-write",
                 relative_output_path,
                 safe_error_message(project_root, provider, &error),
             ));

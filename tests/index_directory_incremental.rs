@@ -7,6 +7,7 @@ use kuusi::{
     summarizer::{DEFAULT_DIRECTORY_INDEX_PROMPT, DEFAULT_FILE_SUMMARY_PROMPT},
 };
 use predicates::prelude::*;
+use serde_json::Value;
 use std::{
     fs,
     num::NonZeroUsize,
@@ -338,24 +339,60 @@ async fn directory_provider_failure_preserves_existing_stale_index() {
         "src/lib.rs.h.md",
         &current_header_for(project.path(), &provider, "src/lib.rs", source),
     );
-    let stale_index = render_directory_index(
+    let stale_src_index = render_directory_index(
         &current_directory_index_metadata(
             "src",
             &provider,
             DEFAULT_DIRECTORY_INDEX_PROMPT,
             "stale-child-input-hash".to_owned(),
         ),
-        "## Navigation\nExisting stale navigation.\n",
+        "## Navigation\nExisting stale src navigation that must not feed a parent request.\n",
     );
-    write_project_file(project.path(), "src/index.h.md", &stale_index);
+    let stale_root_index = "old root index that must remain untouched\n";
+    write_project_file(project.path(), "src/index.h.md", &stale_src_index);
+    write_project_file(project.path(), "index.h.md", stale_root_index);
 
     let output = run_index_failure(&home, &project);
 
     assert!(
         output
+            .stdout
+            .contains("directory provider summaries requested: 1"),
+        "stdout should count only the failed child directory provider attempt: {}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("directory provider summaries completed: 0"),
+        "stdout should not claim failed directory provider completion: {}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("failures: 2"),
+        "stdout should count the child provider failure and blocked root: {}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.contains("phase: directory-child-blocked"),
+        "stderr should group the blocked root failure: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("phase: directory-provider"),
+        "stderr should group the child provider failure: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("  - index.h.md: skipped directory index because child directory index generation failed for src/index.h.md"),
+        "stderr should explain why the root directory did not consume stale child output: {}",
+        output.stderr
+    );
+    assert!(
+        output
             .stderr
-            .contains("provider returned non-success status 500"),
-        "stderr should report the provider failure: {}",
+            .contains("  - src/index.h.md: provider returned non-success status 500"),
+        "stderr should report the provider failure against the child directory output: {}",
         output.stderr
     );
     assert!(
@@ -370,8 +407,33 @@ async fn directory_provider_failure_preserves_existing_stale_index() {
     );
     assert_eq!(
         read_project_file(project.path(), "src/index.h.md"),
-        stale_index,
-        "provider failure must not replace the existing stale directory index"
+        stale_src_index,
+        "provider failure must not replace the existing stale child directory index"
+    );
+    assert_eq!(
+        read_project_file(project.path(), "index.h.md"),
+        stale_root_index,
+        "blocked parent directory output should not be replaced"
+    );
+
+    let requests = provider_requests(&server).await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "root directory provider must not be called"
+    );
+    let request_message = provider_user_message(&requests[0]);
+    assert!(
+        request_message.contains("Directory path: src\n\n"),
+        "the only directory provider request should target the failed child directory: {request_message}"
+    );
+    assert!(
+        !request_message.contains("Existing stale src navigation"),
+        "failed child generation must not consume the existing stale child index: {request_message}"
+    );
+    assert!(
+        !request_message.contains(stale_root_index.trim()),
+        "parent stale output must never be sent to the provider: {request_message}"
     );
 }
 
@@ -481,6 +543,16 @@ fn unreadable_existing_directory_index_fails_freshness_check_explicitly() {
 
     let output = run_index_failure(&home, &project);
 
+    assert!(
+        output.stderr.contains("phase: generated-read"),
+        "stderr should group the freshness read failure under generated-read: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("phase: directory-child-blocked"),
+        "stderr should group the blocked root after freshness read failure: {}",
+        output.stderr
+    );
     assert!(
         output
             .stderr
@@ -626,6 +698,20 @@ async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {
         .into_iter()
         .filter(|request| request.url.path() == "/v1/chat/completions")
         .collect()
+}
+
+fn provider_user_message(request: &wiremock::Request) -> String {
+    let body: Value = request
+        .body_json()
+        .expect("provider request body should be JSON");
+    body["messages"]
+        .as_array()
+        .expect("provider request should include messages")
+        .iter()
+        .find(|message| message["role"].as_str() == Some("user"))
+        .and_then(|message| message["content"].as_str())
+        .expect("provider request should include a user message")
+        .to_owned()
 }
 
 fn current_header_for(
