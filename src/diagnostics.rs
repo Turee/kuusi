@@ -77,6 +77,20 @@ pub enum KuusiError {
         field: &'static str,
         reason: &'static str,
     },
+    #[error("failed to {operation} at {path}: {source}")]
+    DiscoveryIo {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to {operation} at {path}: {source}")]
+    DiscoveryWalk {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: ignore::Error,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, KuusiError>;
