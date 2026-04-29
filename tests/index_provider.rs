@@ -1,0 +1,358 @@
+use assert_cmd::Command;
+use predicates::prelude::*;
+use serde_json::{json, Value};
+use std::{fs, path::Path};
+use tempfile::tempdir;
+use wiremock::{
+    matchers::{method, path},
+    Mock, MockServer, ResponseTemplate,
+};
+
+const FAKE_SECRET: &str = "sk-test-secret-do-not-print";
+const MODEL: &str = "test-model";
+
+fn kuusi() -> Command {
+    Command::cargo_bin("kuusi").expect("kuusi binary should build")
+}
+
+#[tokio::test]
+async fn index_requests_one_provider_summary_per_recognized_non_generated_source() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "## Purpose\nMock summary.\n"
+                    }
+                }
+            ]
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, Some(2)));
+    write_project_file(project.path(), ".gitignore", "ignored.rs\n*.log\n");
+    write_project_file(project.path(), "README.md", "project docs\n");
+    write_project_file(project.path(), "src/main.rs", "fn main() {}\n");
+    write_project_file(project.path(), "notes.txt", "operator notes\n");
+    write_project_file(project.path(), "ignored.rs", "must not be sent\n");
+    write_project_file(project.path(), "debug.log", "must not be sent\n");
+    write_project_file(project.path(), "index.h.md", "generated root\n");
+    write_project_file(project.path(), "src/main.rs.h.md", "generated leaf\n");
+
+    let output = kuusi()
+        .arg("index")
+        .env("HOME", home.path())
+        .current_dir(project.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty())
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("stdout should be UTF-8");
+
+    assert!(
+        stdout.contains("3 recognized source/text files discovered"),
+        "stdout should report recognized source count: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 3"),
+        "stdout should report requested provider count: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 3"),
+        "stdout should report completed provider count: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf-header and directory-index phases not run in S03"),
+        "stdout should say generation phases are intentionally absent: {stdout}"
+    );
+    for forbidden in [
+        FAKE_SECRET,
+        "project docs",
+        "fn main",
+        "operator notes",
+        "Mock summary",
+        "README.md",
+        "src/main.rs",
+        "notes.txt",
+    ] {
+        assert!(
+            !stdout.contains(forbidden),
+            "stdout must stay count-level and safe; leaked `{forbidden}` in {stdout}"
+        );
+    }
+
+    let requests = provider_requests(&server).await;
+    assert_eq!(
+        requests.len(),
+        3,
+        "provider should receive exactly three requests"
+    );
+    let request_bodies = requests
+        .iter()
+        .map(|request| {
+            String::from_utf8(request.body.clone()).expect("request body should be UTF-8")
+        })
+        .collect::<Vec<_>>();
+    assert_body_mentions(&request_bodies, "README.md");
+    assert_body_mentions(&request_bodies, "src/main.rs");
+    assert_body_mentions(&request_bodies, "notes.txt");
+    for forbidden in ["ignored.rs", "debug.log", "index.h.md", "src/main.rs.h.md"] {
+        assert_body_omits(&request_bodies, forbidden);
+    }
+    for request in requests {
+        let body: Value = request
+            .body_json()
+            .expect("provider request body should be JSON");
+        assert_eq!(body["model"], MODEL);
+    }
+    assert_no_new_header_files(project.path(), &["index.h.md", "src/main.rs.h.md"]);
+}
+
+#[tokio::test]
+async fn index_with_zero_sources_reports_zero_and_does_not_call_provider() {
+    let server = MockServer::start().await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+
+    let output = kuusi()
+        .arg("index")
+        .env("HOME", home.path())
+        .current_dir(project.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty())
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("stdout should be UTF-8");
+
+    assert!(
+        stdout.contains("0 recognized source/text files discovered"),
+        "stdout should report zero source count: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 0"),
+        "stdout should report zero requested summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 0"),
+        "stdout should report zero completed summaries: {stdout}"
+    );
+    assert!(
+        provider_requests(&server).await.is_empty(),
+        "provider must not be contacted for an empty source set"
+    );
+    assert_no_header_files(project.path());
+}
+
+#[tokio::test]
+async fn index_provider_failure_redacts_secret_and_does_not_claim_completion_or_write_files() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(format!("upstream failed for bearer {FAKE_SECRET}")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(
+        project.path(),
+        "src/lib.rs",
+        "pub fn answer() -> u8 { 42 }\n",
+    );
+
+    let output = kuusi()
+        .arg("index")
+        .env("HOME", home.path())
+        .current_dir(project.path())
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
+
+    assert!(
+        stdout.is_empty(),
+        "stdout should be empty on provider failure: {stdout}"
+    );
+    assert!(
+        stderr.contains("provider returned non-success status 500"),
+        "stderr should identify provider status failure: {stderr}"
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "stderr should include a redacted marker for the upstream secret: {stderr}"
+    );
+    assert!(
+        !stderr.contains(FAKE_SECRET),
+        "stderr must not leak the configured API key: {stderr}"
+    );
+    assert!(
+        !stderr.contains("pub fn answer"),
+        "stderr must not leak source contents: {stderr}"
+    );
+    assert!(
+        !stdout.contains("provider summaries completed"),
+        "stdout must not claim provider completion on failure: {stdout}"
+    );
+    assert_no_header_files(project.path());
+}
+
+#[tokio::test]
+async fn index_success_does_not_create_leaf_headers_or_directory_indexes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "## Purpose\nMock summary.\n"
+                    }
+                }
+            ]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(project.path(), "src/lib.rs", "pub fn lib() {}\n");
+    write_project_file(project.path(), "docs/guide.md", "# Guide\n");
+
+    kuusi()
+        .arg("index")
+        .env("HOME", home.path())
+        .current_dir(project.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    assert_no_header_files(project.path());
+}
+
+async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {
+    server
+        .received_requests()
+        .await
+        .expect("mock server should record provider requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/v1/chat/completions")
+        .collect()
+}
+
+fn write_default_config(home: &Path, contents: &str) {
+    let path = default_config_path(home);
+    fs::create_dir_all(path.parent().expect("config path should have parent"))
+        .expect("config directory should be created");
+    fs::write(path, contents).expect("config fixture should be written");
+}
+
+fn write_project_file(project: &Path, relative_path: &str, contents: &str) {
+    let path = project.join(relative_path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("project fixture parent should be created");
+    }
+    fs::write(path, contents).expect("project fixture should be written");
+}
+
+fn provider_config(server: &MockServer, parallelism: Option<usize>) -> String {
+    let parallelism = parallelism
+        .map(|value| format!(",\n        \"parallelism\": {value}"))
+        .unwrap_or_default();
+    format!(
+        r#"
+        {{
+          "provider": {{
+            "base_url": "{}/v1",
+            "api_key": "{FAKE_SECRET}",
+            "model": "{MODEL}"{}
+          }}
+        }}
+        "#,
+        server.uri(),
+        parallelism
+    )
+}
+
+fn default_config_path(home: &Path) -> std::path::PathBuf {
+    home.join(".config/kuusi/config.json")
+}
+
+fn assert_body_mentions(bodies: &[String], expected: &str) {
+    assert!(
+        bodies.iter().any(|body| body.contains(expected)),
+        "at least one provider request should mention `{expected}`; bodies: {bodies:?}"
+    );
+}
+
+fn assert_body_omits(bodies: &[String], forbidden: &str) {
+    assert!(
+        bodies.iter().all(|body| !body.contains(forbidden)),
+        "provider requests must not mention `{forbidden}`; bodies: {bodies:?}"
+    );
+}
+
+fn assert_no_new_header_files(project: &Path, existing_relative_paths: &[&str]) {
+    let existing = existing_relative_paths
+        .iter()
+        .map(|path| project.join(path).display().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    let discovered = header_files(project)
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+
+    assert_eq!(
+        discovered, existing,
+        "index should not create any new header files"
+    );
+}
+
+fn assert_no_header_files(project: &Path) {
+    let header_files = header_files(project);
+    assert!(
+        header_files.is_empty(),
+        "index must not create header files: {header_files:?}"
+    );
+}
+
+fn header_files(project: &Path) -> Vec<String> {
+    let mut stack = vec![project.to_path_buf()];
+    let mut header_files = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("project directory should be readable") {
+            let entry = entry.expect("project directory entry should be readable");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|file_name| file_name.to_str())
+                .is_some_and(|file_name| file_name == "index.h.md" || file_name.ends_with(".h.md"))
+            {
+                header_files.push(path.display().to_string());
+            }
+        }
+    }
+
+    header_files.sort();
+    header_files
+}

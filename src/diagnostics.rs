@@ -91,6 +91,19 @@ pub enum KuusiError {
         #[source]
         source: ignore::Error,
     },
+    #[error("failed to {operation}: {source}")]
+    RuntimeInitialization {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to {operation} at {path}: {source}")]
+    SourceRead {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("provider transport failure during {operation} at {endpoint}: {message}")]
     ProviderTransport {
         operation: &'static str,

@@ -2,6 +2,10 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use std::{fs, path::Path};
 use tempfile::{tempdir, TempDir};
+use wiremock::{
+    matchers::{method, path},
+    Mock, MockServer, ResponseTemplate,
+};
 
 const FAKE_SECRET: &str = "sk-test-secret-do-not-print";
 
@@ -29,8 +33,8 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
     let project_root = project.path().display().to_string();
 
     assert!(
-        stdout.contains("startup complete"),
-        "stdout should report startup completion honestly: {stdout}"
+        stdout.contains("kuusi index complete"),
+        "stdout should report index completion honestly: {stdout}"
     );
     assert!(
         stdout.contains("configuration loaded"),
@@ -49,8 +53,16 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
         "empty project should report zero discovered sources: {stdout}"
     );
     assert!(
-        stdout.contains("provider, header, and directory-index phases not run"),
-        "stdout should avoid claiming future phases: {stdout}"
+        stdout.contains("provider summaries requested: 0"),
+        "empty project should report zero requested provider summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 0"),
+        "empty project should report zero completed provider summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf-header and directory-index phases not run in S03"),
+        "stdout should avoid claiming generated-output phases: {stdout}"
     );
     for forbidden in ["provider call", "generated", "indexed"] {
         assert!(
@@ -61,11 +73,27 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
     assert_no_header_files(project.path());
 }
 
-#[test]
-fn index_with_valid_config_reports_discovered_source_count_without_listing_secrets_or_outputs() {
+#[tokio::test]
+async fn index_with_valid_config_reports_discovered_source_count_without_listing_secrets_or_outputs(
+) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "## Purpose\nMock summary.\n"
+                    }
+                }
+            ]
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
-    write_default_config(home.path(), valid_config_without_parallelism());
+    write_default_config(home.path(), &valid_config_for_provider(&server));
     write_project_file(
         project.path(),
         ".gitignore",
@@ -108,8 +136,16 @@ fn index_with_valid_config_reports_discovered_source_count_without_listing_secre
         "stdout should report discovery completion: {stdout}"
     );
     assert!(
-        stdout.contains("provider, header, and directory-index phases not run"),
-        "stdout should avoid claiming future phases: {stdout}"
+        stdout.contains("provider summaries requested: 3"),
+        "stdout should report provider requested count: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 3"),
+        "stdout should report provider completed count: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf-header and directory-index phases not run in S03"),
+        "stdout should avoid claiming generated-output phases: {stdout}"
     );
     for forbidden in [
         FAKE_SECRET,
@@ -118,6 +154,7 @@ fn index_with_valid_config_reports_discovered_source_count_without_listing_secre
         "operator notes",
         "must not be read",
         "generated root",
+        "Mock summary",
         "README.md",
         "src/main.rs",
         "notes.txt",
@@ -413,6 +450,21 @@ fn valid_config_without_parallelism() -> &'static str {
       }
     }
     "#
+}
+
+fn valid_config_for_provider(server: &MockServer) -> String {
+    format!(
+        r#"
+        {{
+          "provider": {{
+            "base_url": "{}/v1",
+            "api_key": "sk-test-secret-do-not-print",
+            "model": "test-model"
+          }}
+        }}
+        "#,
+        server.uri()
+    )
 }
 
 fn assert_no_secret_leak(output: &CommandOutput) {
