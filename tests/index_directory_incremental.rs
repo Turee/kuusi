@@ -779,6 +779,8 @@ fn provider_config_for_url(base_url: &str) -> ProviderConfig {
         api_key: FAKE_SECRET.to_owned(),
         model: MODEL.to_owned(),
         parallelism: NonZeroUsize::new(4).expect("parallelism should be non-zero"),
+        max_tokens: NonZeroUsize::new(120_000).expect("max_tokens should be non-zero"),
+        reasoning_effort: "medium".to_owned(),
     }
 }
 

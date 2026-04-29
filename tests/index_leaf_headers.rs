@@ -659,6 +659,8 @@ fn current_header_for(
         api_key: FAKE_SECRET.to_owned(),
         model: MODEL.to_owned(),
         parallelism: NonZeroUsize::new(4).expect("parallelism should be non-zero"),
+        max_tokens: NonZeroUsize::new(120_000).expect("max_tokens should be non-zero"),
+        reasoning_effort: "medium".to_owned(),
     };
     let metadata = current_file_header_metadata(&source, &provider, DEFAULT_FILE_SUMMARY_PROMPT);
 

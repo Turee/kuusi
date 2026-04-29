@@ -20,6 +20,8 @@ pub struct ProviderConfig {
     pub api_key: String,
     pub model: String,
     pub parallelism: NonZeroUsize,
+    pub max_tokens: NonZeroUsize,
+    pub reasoning_effort: String,
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -81,6 +83,8 @@ fn validate_config(path: &Path, raw: &Value) -> Result<Config> {
     let api_key = required_trimmed(provider, path, "provider.api_key", "api_key")?;
     let model = required_trimmed(provider, path, "provider.model", "model")?;
     let parallelism = parallelism(provider, path)?;
+    let max_tokens = max_tokens(provider, path)?;
+    let reasoning_effort = reasoning_effort(provider, path)?;
 
     Ok(Config {
         provider: ProviderConfig {
@@ -88,6 +92,8 @@ fn validate_config(path: &Path, raw: &Value) -> Result<Config> {
             api_key,
             model,
             parallelism,
+            max_tokens,
+            reasoning_effort,
         },
     })
 }
@@ -140,6 +146,60 @@ fn parallelism(provider: &Map<String, Value>, path: &Path) -> Result<NonZeroUsiz
     })?;
 
     Ok(NonZeroUsize::new(value).expect("value was checked to be non-zero"))
+}
+
+fn max_tokens(provider: &Map<String, Value>, path: &Path) -> Result<NonZeroUsize> {
+    let (Some(value), field) = provider
+        .get("max_tokens")
+        .map(|value| (Some(value), "provider.max_tokens"))
+        .unwrap_or_else(|| {
+            provider
+                .get("maxTokens")
+                .map(|value| (Some(value), "provider.maxTokens"))
+                .unwrap_or((None, "provider.max_tokens"))
+        })
+    else {
+        return Ok(NonZeroUsize::new(120_000).expect("default max_tokens is non-zero"));
+    };
+
+    let Some(value) = value.as_u64() else {
+        return Err(validation_error(path, field, "must be a positive integer"));
+    };
+    if value == 0 {
+        return Err(validation_error(path, field, "must be greater than zero"));
+    }
+    let value = usize::try_from(value)
+        .map_err(|_| validation_error(path, field, "must fit in the current platform usize"))?;
+
+    Ok(NonZeroUsize::new(value).expect("value was checked to be non-zero"))
+}
+
+fn reasoning_effort(provider: &Map<String, Value>, path: &Path) -> Result<String> {
+    let (Some(value), field) = provider
+        .get("reasoning_effort")
+        .map(|value| (Some(value), "provider.reasoning_effort"))
+        .unwrap_or_else(|| {
+            provider
+                .get("reasoningEffort")
+                .map(|value| (Some(value), "provider.reasoningEffort"))
+                .unwrap_or((None, "provider.reasoning_effort"))
+        })
+    else {
+        return Ok("medium".to_owned());
+    };
+
+    let Some(value) = value.as_str() else {
+        return Err(validation_error(path, field, "must be a string"));
+    };
+    let trimmed = value.trim();
+    match trimmed {
+        "low" | "medium" | "high" => Ok(trimmed.to_owned()),
+        _ => Err(validation_error(
+            path,
+            field,
+            "must be one of low, medium, or high",
+        )),
+    }
 }
 
 fn validation_error(path: &Path, field: &'static str, reason: &'static str) -> KuusiError {

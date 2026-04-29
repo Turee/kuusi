@@ -81,6 +81,7 @@ pub struct IndexStartupStatus {
     pub provider_summaries_completed: usize,
     pub leaf_headers_generated: usize,
     pub leaf_headers_skipped_unchanged: usize,
+    pub leaf_headers_skipped_too_large: usize,
     pub directory_provider_summaries_requested: usize,
     pub directory_provider_summaries_completed: usize,
     pub directory_indexes_generated: usize,
@@ -116,10 +117,19 @@ pub fn run_index() -> Result<IndexStartupStatus> {
     let source_files = discover_sources(&project_root)?;
     let leaf_generation =
         generate_stale_leaf_headers(&project_root, &config.provider, &source_files)?;
+    let directory_source_files = source_files
+        .iter()
+        .filter(|source| {
+            !leaf_generation
+                .skipped_too_large_sources
+                .contains(&source.relative_path)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let directory_generation = generate_directory_indexes(
         &project_root,
         &config.provider,
-        &source_files,
+        &directory_source_files,
         &leaf_generation.failed_leaf_sources,
     )?;
 
@@ -134,6 +144,7 @@ pub fn run_index() -> Result<IndexStartupStatus> {
         provider_summaries_completed: leaf_generation.provider_summaries_completed,
         leaf_headers_generated: leaf_generation.leaf_headers_generated,
         leaf_headers_skipped_unchanged: leaf_generation.leaf_headers_skipped_unchanged,
+        leaf_headers_skipped_too_large: leaf_generation.leaf_headers_skipped_too_large,
         directory_provider_summaries_requested: directory_generation.provider_summaries_requested,
         directory_provider_summaries_completed: directory_generation.provider_summaries_completed,
         directory_indexes_generated: directory_generation.directory_indexes_generated,
@@ -156,8 +167,10 @@ struct LeafHeaderGenerationStatus {
     provider_summaries_completed: usize,
     leaf_headers_generated: usize,
     leaf_headers_skipped_unchanged: usize,
+    leaf_headers_skipped_too_large: usize,
     failures: Vec<IndexWorkFailure>,
     failed_leaf_sources: BTreeSet<PathBuf>,
+    skipped_too_large_sources: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,10 +189,18 @@ fn generate_stale_leaf_headers(
 ) -> Result<LeafHeaderGenerationStatus> {
     let mut pending = Vec::new();
     let mut skipped_unchanged = 0;
+    let mut skipped_too_large = 0;
     let mut failures = Vec::new();
     let mut failed_leaf_sources = BTreeSet::new();
+    let mut skipped_too_large_sources = BTreeSet::new();
 
     for source in source_files {
+        if source_exceeds_max_tokens(source, provider) {
+            skipped_too_large += 1;
+            skipped_too_large_sources.insert(source.relative_path.clone());
+            continue;
+        }
+
         if existing_leaf_header_is_current(source, provider)? {
             skipped_unchanged += 1;
             continue;
@@ -197,8 +218,10 @@ fn generate_stale_leaf_headers(
             provider_summaries_completed: 0,
             leaf_headers_generated: 0,
             leaf_headers_skipped_unchanged: skipped_unchanged,
+            leaf_headers_skipped_too_large: skipped_too_large,
             failures,
             failed_leaf_sources,
+            skipped_too_large_sources,
         });
     }
 
@@ -274,8 +297,10 @@ fn generate_stale_leaf_headers(
         provider_summaries_completed,
         leaf_headers_generated,
         leaf_headers_skipped_unchanged: skipped_unchanged,
+        leaf_headers_skipped_too_large: skipped_too_large,
         failures,
         failed_leaf_sources,
+        skipped_too_large_sources,
     })
 }
 
@@ -551,6 +576,10 @@ fn provider_output_redactor(provider: &ProviderConfig) -> Redactor {
     ])
 }
 
+fn source_exceeds_max_tokens(source: &SourceFile, provider: &ProviderConfig) -> bool {
+    source.byte_len > provider.max_tokens.get() as u64
+}
+
 fn existing_leaf_header_is_current(source: &SourceFile, provider: &ProviderConfig) -> Result<bool> {
     let header_path = leaf_header_path(&source.absolute_path);
     let markdown = match fs::read_to_string(&header_path) {
@@ -665,7 +694,7 @@ fn sort_failures(failures: &mut [IndexWorkFailure]) {
 
 fn format_index_status(status: &IndexStartupStatus) -> String {
     format!(
-        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}; directory indexes skipped unchanged: {}; failures: {}\n",
+        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; leaf headers skipped too large: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}; directory indexes skipped unchanged: {}; failures: {}\n",
         status.config_path.display(),
         status.project_root.display(),
         status.discovered_source_count(),
@@ -673,6 +702,7 @@ fn format_index_status(status: &IndexStartupStatus) -> String {
         status.provider_summaries_completed,
         status.leaf_headers_generated,
         status.leaf_headers_skipped_unchanged,
+        status.leaf_headers_skipped_too_large,
         status.directory_provider_summaries_requested,
         status.directory_provider_summaries_completed,
         status.directory_indexes_generated,

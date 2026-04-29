@@ -370,6 +370,8 @@ fn provider_config(base_url: String, parallelism: NonZeroUsize) -> ProviderConfi
         api_key: FAKE_API_KEY.to_owned(),
         model: MODEL.to_owned(),
         parallelism,
+        max_tokens: NonZeroUsize::new(120_000).expect("max_tokens should be non-zero"),
+        reasoning_effort: "medium".to_owned(),
     }
 }
 

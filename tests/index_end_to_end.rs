@@ -206,6 +206,81 @@ async fn nested_fixture_generates_full_index_tree_and_unchanged_rerun_skips_all_
     );
 }
 
+#[tokio::test]
+async fn files_over_configured_max_tokens_are_skipped_without_blocking_directory_indexes() {
+    let server = MockServer::start().await;
+    mock_generic_provider(&server, 2).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(
+        home.path(),
+        &provider_config_json_with_max_tokens(&server, 64),
+    );
+    write_project_file(
+        project.path(),
+        "small.rs",
+        "pub fn small() -> usize { 1 }\n",
+    );
+    write_project_file(
+        project.path(),
+        "large.rs",
+        &"pub fn large() {}\n".repeat(16),
+    );
+
+    let stdout = run_index_success(home.path(), project.path());
+
+    assert_count_level_stdout(
+        &stdout,
+        &[
+            "2 recognized source/text files discovered",
+            "provider summaries requested: 1",
+            "provider summaries completed: 1",
+            "leaf headers generated: 1",
+            "leaf headers skipped unchanged: 0",
+            "leaf headers skipped too large: 1",
+            "directory provider summaries requested: 1",
+            "directory provider summaries completed: 1",
+            "directory indexes generated: 1",
+            "failures: 0",
+        ],
+    );
+    assert!(
+        project.path().join("small.rs.h.md").exists(),
+        "small source should still be summarized"
+    );
+    assert!(
+        !project.path().join("large.rs.h.md").exists(),
+        "oversized source should not produce a leaf header"
+    );
+    assert_directory_index(
+        project.path(),
+        "index.h.md",
+        ".",
+        &[
+            "directory-marker:generic-root",
+            "leaf-summary-marker:generic",
+        ],
+    );
+
+    let requests = provider_requests(&server).await;
+    assert_eq!(
+        requests.len(),
+        2,
+        "only the small leaf and root directory should contact the provider"
+    );
+    for request in requests {
+        let message = provider_user_message(&request);
+        assert!(
+            !message.contains("Path: large.rs"),
+            "oversized file must not be sent to the provider: {message}"
+        );
+        assert!(
+            !message.contains("pub fn large"),
+            "oversized file body must not be sent to the provider: {message}"
+        );
+    }
+}
+
 async fn mock_marker_provider(server: &MockServer, expected_calls: u64) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -235,6 +310,35 @@ async fn mock_marker_provider(server: &MockServer, expected_calls: u64) {
                 )
             } else {
                 directory_body("directory-marker:unexpected", &["missing-child-marker"])
+            };
+
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [
+                    {
+                        "message": {
+                            "content": content
+                        }
+                    }
+                ]
+            }))
+        })
+        .expect(expected_calls)
+        .mount(server)
+        .await;
+}
+
+async fn mock_generic_provider(server: &MockServer, expected_calls: u64) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|request: &wiremock::Request| {
+            let user_message = provider_user_message(request);
+            let content = if user_message.contains("Summarize this source file.") {
+                leaf_body("leaf-summary-marker:generic")
+            } else {
+                directory_body(
+                    "directory-marker:generic-root",
+                    &["leaf-summary-marker:generic"],
+                )
             };
 
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -520,6 +624,23 @@ fn provider_config_json(server: &MockServer) -> String {
             "api_key": "{FAKE_SECRET}",
             "model": "{MODEL}",
             "parallelism": 1
+          }}
+        }}
+        "#,
+        server.uri()
+    )
+}
+
+fn provider_config_json_with_max_tokens(server: &MockServer, max_tokens: usize) -> String {
+    format!(
+        r#"
+        {{
+          "provider": {{
+            "base_url": "{}/v1",
+            "api_key": "{FAKE_SECRET}",
+            "model": "{MODEL}",
+            "parallelism": 1,
+            "max_tokens": {max_tokens}
           }}
         }}
         "#,

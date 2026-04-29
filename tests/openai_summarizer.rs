@@ -44,8 +44,15 @@ async fn summarize_file_sends_expected_request_shape_and_returns_markdown_exactl
             format!("Bearer {FAKE_API_KEY}").as_str(),
         ))
         .and(header("content-type", "application/json"))
-        .and(body_partial_json(json!({ "model": MODEL })))
+        .and(body_partial_json(json!({
+            "model": MODEL,
+            "reasoning_effort": "medium"
+        })))
         .and(body_string_contains("system"))
+        .and(body_string_contains("summarize code modules"))
+        .and(body_string_contains(
+            "concise header of what this file is about",
+        ))
         .and(body_string_contains("## Purpose"))
         .and(body_string_contains("## Inputs"))
         .and(body_string_contains("## Outputs"))
@@ -92,7 +99,10 @@ async fn summarize_directory_index_sends_navigation_prompt_child_bundle_and_retu
             format!("Bearer {FAKE_API_KEY}").as_str(),
         ))
         .and(header("content-type", "application/json"))
-        .and(body_partial_json(json!({ "model": MODEL })))
+        .and(body_partial_json(json!({
+            "model": MODEL,
+            "reasoning_effort": "medium"
+        })))
         .and(body_string_contains("navigation guide"))
         .and(body_string_contains("what to inspect first"))
         .and(body_string_contains("do not invent behavior"))
@@ -456,6 +466,8 @@ fn provider_config(base_url: String) -> ProviderConfig {
         api_key: FAKE_API_KEY.to_owned(),
         model: MODEL.to_owned(),
         parallelism: NonZeroUsize::new(4).expect("parallelism should be non-zero"),
+        max_tokens: NonZeroUsize::new(120_000).expect("max_tokens should be non-zero"),
+        reasoning_effort: "medium".to_owned(),
     }
 }
 

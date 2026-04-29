@@ -238,6 +238,8 @@ fn provider_config(base_url: &str, api_key: &str, model: &str) -> ProviderConfig
         api_key: api_key.to_owned(),
         model: model.to_owned(),
         parallelism: NonZeroUsize::new(4).expect("parallelism should be non-zero"),
+        max_tokens: NonZeroUsize::new(120_000).expect("max_tokens should be non-zero"),
+        reasoning_effort: "medium".to_owned(),
     }
 }
 

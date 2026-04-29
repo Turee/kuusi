@@ -11,7 +11,18 @@ const CHAT_COMPLETIONS_PATH_SEGMENT: &str = "chat/completions";
 const SOURCE_FILE_SUMMARY_OPERATION: &str = "summarize source file";
 const DIRECTORY_INDEX_OPERATION: &str = "generate directory index";
 
-pub const DEFAULT_FILE_SUMMARY_PROMPT: &str = "Return markdown only. Summarize the source file for a generated local project context header. Include these sections exactly: ## Purpose, ## Inputs, ## Outputs, and ## State mutations. Be concise, factual, and do not invent behavior that is not visible in the source.";
+pub const DEFAULT_FILE_SUMMARY_PROMPT: &str = r#"Your task is to summarize code modules given to you.
+
+Purpose of this summary is to be part of a codebase indexing tool, so this summary should be a concise header of what this file is about.
+
+Return markdown only. For each summary, include these sections exactly:
+
+## Purpose
+## Inputs
+## Outputs
+## State mutations
+
+Be concise, factual, and do not invent behavior that is not visible in the source."#;
 pub const DEFAULT_DIRECTORY_INDEX_PROMPT: &str = "Return markdown only. Create a directory navigation guide from the provided direct child summaries and child directory indexes. Focus on what this directory contains, what to inspect first for common questions, which child paths answer those questions, and how the pieces relate. Reference child paths exactly as provided, stay concise and factual, and do not invent behavior that is not visible in the child markdown.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +169,7 @@ impl OpenAiCompatibleSummarizer {
         ];
         let body = ChatCompletionsRequest {
             model: self.provider.model.clone(),
+            reasoning_effort: self.provider.reasoning_effort.clone(),
             messages: vec![
                 ChatMessage {
                     role: "system",
@@ -311,6 +323,7 @@ fn extract_assistant_content(
 #[derive(Debug, Serialize)]
 struct ChatCompletionsRequest {
     model: String,
+    reasoning_effort: String,
     messages: Vec<ChatMessage>,
 }
 

@@ -39,6 +39,8 @@ fn loads_valid_config_and_defaults_parallelism_to_four() {
     assert_eq!(config.provider.api_key, "sk-test-secret");
     assert_eq!(config.provider.model, "test-model");
     assert_eq!(config.provider.parallelism.get(), 4);
+    assert_eq!(config.provider.max_tokens.get(), 120_000);
+    assert_eq!(config.provider.reasoning_effort, "medium");
 }
 
 #[test]
@@ -257,6 +259,127 @@ fn non_http_base_url_scheme_is_rejected() {
 }
 
 #[test]
+fn loads_valid_config_with_explicit_max_tokens() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("config.json");
+    write_config(
+        &path,
+        r#"
+        {
+          "provider": {
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "sk-test-secret",
+            "model": "test-model",
+            "max_tokens": 4096
+          }
+        }
+        "#,
+    );
+
+    let config = load_config_from_path(&path).expect("valid config should load");
+
+    assert_eq!(config.provider.max_tokens.get(), 4096);
+}
+
+#[test]
+fn loads_valid_config_with_camel_case_max_tokens_alias() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("config.json");
+    write_config(
+        &path,
+        r#"
+        {
+          "provider": {
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "sk-test-secret",
+            "model": "test-model",
+            "maxTokens": 8192
+          }
+        }
+        "#,
+    );
+
+    let config = load_config_from_path(&path).expect("valid config should load");
+
+    assert_eq!(config.provider.max_tokens.get(), 8192);
+}
+
+#[test]
+fn loads_valid_config_with_explicit_reasoning_effort() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("config.json");
+    write_config(
+        &path,
+        r#"
+        {
+          "provider": {
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "sk-test-secret",
+            "model": "test-model",
+            "reasoning_effort": "high"
+          }
+        }
+        "#,
+    );
+
+    let config = load_config_from_path(&path).expect("valid config should load");
+
+    assert_eq!(config.provider.reasoning_effort, "high");
+}
+
+#[test]
+fn loads_valid_config_with_camel_case_reasoning_effort_alias() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("config.json");
+    write_config(
+        &path,
+        r#"
+        {
+          "provider": {
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "sk-test-secret",
+            "model": "test-model",
+            "reasoningEffort": "low"
+          }
+        }
+        "#,
+    );
+
+    let config = load_config_from_path(&path).expect("valid config should load");
+
+    assert_eq!(config.provider.reasoning_effort, "low");
+}
+
+#[test]
+fn invalid_reasoning_effort_is_rejected_with_actionable_field_error() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("config.json");
+    write_config(
+        &path,
+        r#"
+        {
+          "provider": {
+            "base_url": "https://llm.example.test/v1",
+            "api_key": "sk-test-secret",
+            "model": "test-model",
+            "reasoning_effort": "extreme"
+          }
+        }
+        "#,
+    );
+
+    let error = load_config_from_path(&path).expect_err("invalid reasoning_effort should fail");
+
+    assert_validation_error(
+        &error,
+        &path,
+        "provider.reasoning_effort",
+        "must be one of low, medium, or high",
+    );
+    assert_display_mentions_path_without_secret(&error, &path, "sk-test-secret");
+}
+
+#[test]
 fn zero_parallelism_is_rejected_with_actionable_field_error() {
     let dir = tempdir().expect("tempdir should be created");
     let path = dir.path().join("config.json");
@@ -280,6 +403,35 @@ fn zero_parallelism_is_rejected_with_actionable_field_error() {
         &error,
         &path,
         "provider.parallelism",
+        "must be greater than zero",
+    );
+    assert_display_mentions_path_without_secret(&error, &path, "sk-test-secret");
+}
+
+#[test]
+fn zero_max_tokens_is_rejected_with_actionable_field_error() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("config.json");
+    write_config(
+        &path,
+        r#"
+        {
+          "provider": {
+            "base_url": "https://llm.example.test/v1",
+            "api_key": "sk-test-secret",
+            "model": "test-model",
+            "max_tokens": 0
+          }
+        }
+        "#,
+    );
+
+    let error = load_config_from_path(&path).expect_err("zero max_tokens should fail");
+
+    assert_validation_error(
+        &error,
+        &path,
+        "provider.max_tokens",
         "must be greater than zero",
     );
     assert_display_mentions_path_without_secret(&error, &path, "sk-test-secret");
