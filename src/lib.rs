@@ -3,6 +3,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod directory_index;
 pub mod discovery;
+pub mod generated_file;
 pub mod header;
 pub mod summarizer;
 

@@ -14,6 +14,7 @@ use crate::{
         directory_index_path, render_directory_index,
     },
     discovery::{discover_sources, SourceFile},
+    generated_file::write_generated_file,
     header::{
         current_file_header_metadata, is_current_file_header, leaf_header_path, render_file_header,
         FileHeaderMetadata,
@@ -176,11 +177,7 @@ fn generate_stale_leaf_headers(
         .collect::<Vec<_>>();
 
     for (path, contents) in &rendered_headers {
-        fs::write(path, contents).map_err(|source| KuusiError::GeneratedHeaderWrite {
-            operation: "write generated leaf header",
-            path: path.clone(),
-            source,
-        })?;
+        write_generated_file(path, contents, "replace generated leaf header")?;
     }
 
     Ok(LeafHeaderGenerationStatus {
