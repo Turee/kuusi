@@ -80,6 +80,10 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
         stdout.contains("directory indexes generated: 0"),
         "empty project should report zero generated directory indexes: {stdout}"
     );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "empty project should report zero skipped directory indexes: {stdout}"
+    );
     for forbidden in ["provider call", "indexed"] {
         assert!(
             !stdout.to_lowercase().contains(forbidden),
@@ -178,6 +182,10 @@ async fn index_with_valid_config_reports_discovered_source_count_without_listing
     assert!(
         stdout.contains("directory indexes generated: 2"),
         "stdout should report generated directory indexes: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "stdout should report skipped directory indexes: {stdout}"
     );
     for forbidden in [
         FAKE_SECRET,

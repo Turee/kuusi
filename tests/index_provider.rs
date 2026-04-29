@@ -76,6 +76,22 @@ async fn index_requests_provider_summaries_for_recognized_sources_and_directorie
         stdout.contains("leaf headers skipped unchanged: 0"),
         "stdout should report unchanged leaf-header skips: {stdout}"
     );
+    assert!(
+        stdout.contains("directory provider summaries requested: 2"),
+        "stdout should report requested directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries completed: 2"),
+        "stdout should report completed directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 2"),
+        "stdout should report generated directory indexes: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "stdout should report skipped directory indexes: {stdout}"
+    );
     for forbidden in [
         FAKE_SECRET,
         "project docs",
@@ -205,8 +221,16 @@ async fn index_with_zero_sources_reports_zero_and_does_not_call_provider() {
         "stdout should report zero requested directory summaries: {stdout}"
     );
     assert!(
+        stdout.contains("directory provider summaries completed: 0"),
+        "stdout should report zero completed directory summaries: {stdout}"
+    );
+    assert!(
         stdout.contains("directory indexes generated: 0"),
         "stdout should report zero generated directory indexes: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "stdout should report zero skipped directory indexes: {stdout}"
     );
     assert!(
         provider_requests(&server).await.is_empty(),

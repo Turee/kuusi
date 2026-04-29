@@ -71,6 +71,10 @@ async fn first_run_generates_leaf_header_with_front_matter_and_body_sections() {
         stdout.contains("directory indexes generated: 2"),
         "stdout should report generated directory indexes: {stdout}"
     );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "stdout should report skipped directory indexes: {stdout}"
+    );
     assert_safe_stdout(&stdout, &[FAKE_SECRET, source, SUMMARY_BODY, "src/lib.rs"]);
 
     let rendered = read_project_file(project.path(), "src/lib.rs.h.md");
@@ -139,6 +143,10 @@ async fn nested_sources_generate_child_directory_indexes_before_root() {
         stdout.contains("directory indexes generated: 3"),
         "stdout should report generated directory indexes: {stdout}"
     );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "stdout should report skipped directory indexes: {stdout}"
+    );
 
     for (relative_path, directory_path, expected_marker) in [
         (
@@ -199,7 +207,7 @@ async fn nested_sources_generate_child_directory_indexes_before_root() {
 #[tokio::test]
 async fn unchanged_rerun_skips_leaf_header_without_contacting_provider_for_leaf_summary() {
     let server = MockServer::start().await;
-    mock_provider_success(&server, 5, SUMMARY_BODY).await;
+    mock_provider_success(&server, 3, SUMMARY_BODY).await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
     write_default_config(home.path(), &provider_config(&server, None));
@@ -211,13 +219,25 @@ async fn unchanged_rerun_skips_leaf_header_without_contacting_provider_for_leaf_
 
     run_index_success(home.path(), project.path());
     let before = read_project_file(project.path(), "src/lib.rs.h.md");
+    let src_index_before = read_project_file(project.path(), "src/index.h.md");
+    let root_index_before = read_project_file(project.path(), "index.h.md");
 
     let stdout = run_index_success(home.path(), project.path());
     let after = read_project_file(project.path(), "src/lib.rs.h.md");
+    let src_index_after = read_project_file(project.path(), "src/index.h.md");
+    let root_index_after = read_project_file(project.path(), "index.h.md");
 
     assert_eq!(
         before, after,
         "unchanged rerun should not rewrite the header"
+    );
+    assert_eq!(
+        src_index_before, src_index_after,
+        "unchanged rerun should not rewrite the src directory index"
+    );
+    assert_eq!(
+        root_index_before, root_index_after,
+        "unchanged rerun should not rewrite the root directory index"
     );
     assert!(
         stdout.contains("provider summaries requested: 0"),
@@ -236,17 +256,25 @@ async fn unchanged_rerun_skips_leaf_header_without_contacting_provider_for_leaf_
         "unchanged rerun should report one skipped header: {stdout}"
     );
     assert!(
-        stdout.contains("directory provider summaries requested: 2"),
-        "directory indexes should regenerate on unchanged rerun: {stdout}"
+        stdout.contains("directory provider summaries requested: 0"),
+        "directory indexes should not request provider summaries on unchanged rerun: {stdout}"
     );
     assert!(
-        stdout.contains("directory indexes generated: 2"),
-        "directory indexes should be regenerated on unchanged rerun: {stdout}"
+        stdout.contains("directory provider summaries completed: 0"),
+        "directory indexes should complete no provider summaries on unchanged rerun: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 0"),
+        "directory indexes should be skipped on unchanged rerun: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 2"),
+        "directory indexes should report two skipped unchanged indexes: {stdout}"
     );
     assert_eq!(
         provider_requests(&server).await.len(),
-        5,
-        "first run should call once for leaf plus two directories; second run should regenerate two directories only"
+        3,
+        "first run should call once for leaf plus two directories; second run should call provider zero times"
     );
 }
 

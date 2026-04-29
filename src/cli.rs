@@ -11,7 +11,7 @@ use crate::{
     diagnostics::Redactor,
     directory_index::{
         candidate_directory_order, current_directory_index_metadata, directory_child_input_hash,
-        directory_index_path, render_directory_index,
+        directory_index_path, is_current_directory_index, render_directory_index,
     },
     discovery::{discover_sources, SourceFile},
     generated_file::write_generated_file,
@@ -64,6 +64,7 @@ pub struct IndexStartupStatus {
     pub directory_provider_summaries_requested: usize,
     pub directory_provider_summaries_completed: usize,
     pub directory_indexes_generated: usize,
+    pub directory_indexes_skipped_unchanged: usize,
 }
 
 impl IndexStartupStatus {
@@ -103,6 +104,8 @@ pub fn run_index() -> Result<IndexStartupStatus> {
         directory_provider_summaries_requested: directory_generation.provider_summaries_requested,
         directory_provider_summaries_completed: directory_generation.provider_summaries_completed,
         directory_indexes_generated: directory_generation.directory_indexes_generated,
+        directory_indexes_skipped_unchanged: directory_generation
+            .directory_indexes_skipped_unchanged,
         source_files,
     })
 }
@@ -126,6 +129,7 @@ struct DirectoryIndexGenerationStatus {
     provider_summaries_requested: usize,
     provider_summaries_completed: usize,
     directory_indexes_generated: usize,
+    directory_indexes_skipped_unchanged: usize,
 }
 
 fn generate_stale_leaf_headers(
@@ -199,6 +203,7 @@ fn generate_directory_indexes(
             provider_summaries_requested: 0,
             provider_summaries_completed: 0,
             directory_indexes_generated: 0,
+            directory_indexes_skipped_unchanged: 0,
         });
     }
 
@@ -214,6 +219,7 @@ fn generate_directory_indexes(
     let mut provider_summaries_requested = 0;
     let mut provider_summaries_completed = 0;
     let mut directory_indexes_generated = 0;
+    let mut directory_indexes_skipped_unchanged = 0;
 
     for directory in &directories {
         let child_inputs =
@@ -223,6 +229,17 @@ fn generate_directory_indexes(
                 .iter()
                 .map(|(path, markdown)| (path.as_path(), markdown.as_str())),
         );
+        let output_path = project_root.join(directory_index_path(directory));
+        if existing_directory_index_is_current(
+            &output_path,
+            directory,
+            provider,
+            &child_input_hash,
+        )? {
+            directory_indexes_skipped_unchanged += 1;
+            continue;
+        }
+
         let request = DirectoryIndexRequest::new(
             directory.clone(),
             child_inputs
@@ -242,12 +259,11 @@ fn generate_directory_indexes(
         );
         let redacted_markdown = redactor.redact(&provider_markdown);
         let rendered = render_directory_index(&metadata, &redacted_markdown);
-        let output_path = project_root.join(directory_index_path(directory));
-        fs::write(&output_path, rendered).map_err(|source| KuusiError::GeneratedHeaderWrite {
-            operation: "write generated directory index",
-            path: output_path,
-            source,
-        })?;
+        write_generated_file(
+            &output_path,
+            rendered,
+            "atomically write generated directory index",
+        )?;
         directory_indexes_generated += 1;
     }
 
@@ -255,6 +271,7 @@ fn generate_directory_indexes(
         provider_summaries_requested,
         provider_summaries_completed,
         directory_indexes_generated,
+        directory_indexes_skipped_unchanged,
     })
 }
 
@@ -348,6 +365,33 @@ fn existing_leaf_header_is_current(source: &SourceFile, provider: &ProviderConfi
     ))
 }
 
+fn existing_directory_index_is_current(
+    output_path: &Path,
+    directory: &Path,
+    provider: &ProviderConfig,
+    child_input_hash: &str,
+) -> Result<bool> {
+    let markdown = match fs::read_to_string(output_path) {
+        Ok(markdown) => markdown,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(KuusiError::GeneratedHeaderRead {
+                operation: "read existing directory index for freshness check",
+                path: output_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    Ok(is_current_directory_index(
+        &markdown,
+        directory,
+        provider,
+        DEFAULT_DIRECTORY_INDEX_PROMPT,
+        child_input_hash,
+    ))
+}
+
 fn request_provider_summaries(
     provider: ProviderConfig,
     requests: Vec<FileSummaryRequest>,
@@ -391,7 +435,7 @@ fn file_summary_request(source_file: &SourceFile) -> Result<FileSummaryRequest> 
 
 fn format_index_status(status: &IndexStartupStatus) -> String {
     format!(
-        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}\n",
+        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}; directory indexes skipped unchanged: {}\n",
         status.config_path.display(),
         status.project_root.display(),
         status.discovered_source_count(),
@@ -401,6 +445,7 @@ fn format_index_status(status: &IndexStartupStatus) -> String {
         status.leaf_headers_skipped_unchanged,
         status.directory_provider_summaries_requested,
         status.directory_provider_summaries_completed,
-        status.directory_indexes_generated
+        status.directory_indexes_generated,
+        status.directory_indexes_skipped_unchanged
     )
 }
