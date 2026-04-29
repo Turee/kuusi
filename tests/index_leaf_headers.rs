@@ -7,6 +7,7 @@ use kuusi::{
     summarizer::DEFAULT_FILE_SUMMARY_PROMPT,
 };
 use predicates::prelude::*;
+use serde_json::Value;
 use std::{fs, num::NonZeroUsize, path::Path};
 use tempfile::tempdir;
 use url::Url;
@@ -18,6 +19,9 @@ use wiremock::{
 const FAKE_SECRET: &str = "sk-test-secret-do-not-print";
 const MODEL: &str = "test-model";
 const SUMMARY_BODY: &str = "## Purpose\nMock summary.\n\n## Inputs\nThe source file.\n\n## Outputs\nA concise markdown header.\n\n## State mutations\nNone.\n";
+const NESTED_DIRECTORY_MARKER: &str = "nested-directory-index-marker";
+const SRC_DIRECTORY_MARKER: &str = "src-directory-index-marker";
+const ROOT_DIRECTORY_MARKER: &str = "root-directory-index-marker";
 
 fn kuusi() -> Command {
     Command::cargo_bin("kuusi").expect("kuusi binary should build")
@@ -113,7 +117,7 @@ async fn first_run_generates_leaf_header_with_front_matter_and_body_sections() {
 #[tokio::test]
 async fn nested_sources_generate_child_directory_indexes_before_root() {
     let server = MockServer::start().await;
-    mock_provider_success(&server, 6, "## Navigation\nProvider body preserved.\n").await;
+    mock_provider_success_with_directory_markers(&server, 6).await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
     write_default_config(home.path(), &provider_config(&server, None));
@@ -136,10 +140,14 @@ async fn nested_sources_generate_child_directory_indexes_before_root() {
         "stdout should report generated directory indexes: {stdout}"
     );
 
-    for (relative_path, directory_path) in [
-        ("src/nested/index.h.md", "src/nested"),
-        ("src/index.h.md", "src"),
-        ("index.h.md", "."),
+    for (relative_path, directory_path, expected_marker) in [
+        (
+            "src/nested/index.h.md",
+            "src/nested",
+            NESTED_DIRECTORY_MARKER,
+        ),
+        ("src/index.h.md", "src", SRC_DIRECTORY_MARKER),
+        ("index.h.md", ".", ROOT_DIRECTORY_MARKER),
     ] {
         let rendered = read_project_file(project.path(), relative_path);
         let parsed = parse_directory_index(&rendered).expect("directory index should parse");
@@ -147,7 +155,7 @@ async fn nested_sources_generate_child_directory_indexes_before_root() {
         assert_eq!(parsed.metadata.directory_path, directory_path);
         assert!(!parsed.metadata.child_input_hash.trim().is_empty());
         assert!(
-            parsed.body.contains("Provider body preserved."),
+            parsed.body.contains(expected_marker),
             "provider body should be preserved for {relative_path}: {}",
             parsed.body
         );
@@ -157,23 +165,35 @@ async fn nested_sources_generate_child_directory_indexes_before_root() {
     }
 
     let requests = provider_requests(&server).await;
-    let directory_request_bodies = requests
+    let directory_request_messages = requests
         .iter()
-        .map(|request| {
-            String::from_utf8(request.body.clone()).expect("request body should be UTF-8")
-        })
-        .filter(|body| body.contains("Generate a directory navigation guide."))
+        .map(provider_user_message)
+        .filter(|message| message.contains("Generate a directory navigation guide."))
         .collect::<Vec<_>>();
     assert_eq!(
-        directory_request_bodies.len(),
+        directory_request_messages.len(),
         3,
         "three directory provider requests should be made"
     );
-    assert!(directory_request_bodies[0].contains("Directory path: src/nested"));
-    assert!(directory_request_bodies[1].contains("Directory path: src"));
-    assert!(directory_request_bodies[1].contains("Child: src/nested/index.h.md"));
-    assert!(directory_request_bodies[2].contains("Directory path: ."));
-    assert!(directory_request_bodies[2].contains("Child: src/index.h.md"));
+    let nested_request = directory_request_message_for(&directory_request_messages, "src/nested");
+    assert!(nested_request.contains("Child: src/nested/deep.rs.h.md"));
+    assert!(nested_request.contains("Mock summary"));
+
+    let src_request = directory_request_message_for(&directory_request_messages, "src");
+    assert!(src_request.contains("Child: src/lib.rs.h.md"));
+    assert!(src_request.contains("Child: src/nested/index.h.md"));
+    assert!(
+        src_request.contains(NESTED_DIRECTORY_MARKER),
+        "src directory request should include the nested directory index body: {src_request}"
+    );
+
+    let root_request = directory_request_message_for(&directory_request_messages, ".");
+    assert!(root_request.contains("Child: README.md.h.md"));
+    assert!(root_request.contains("Child: src/index.h.md"));
+    assert!(
+        root_request.contains(SRC_DIRECTORY_MARKER),
+        "root request should include the generated src directory index body, proving root-last input dependency: {root_request}"
+    );
 }
 
 #[tokio::test]
@@ -427,6 +447,66 @@ async fn mock_provider_success(server: &MockServer, expected_calls: u64, body: &
         .expect(expected_calls)
         .mount(server)
         .await;
+}
+
+async fn mock_provider_success_with_directory_markers(server: &MockServer, expected_calls: u64) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|request: &wiremock::Request| {
+            let user_message = provider_user_message(request);
+            let content = if user_message.contains("Summarize this source file.") {
+                SUMMARY_BODY
+            } else if user_message.contains("Directory path: src/nested\n\n") {
+                "## Navigation\nNested navigation body includes nested-directory-index-marker.\n"
+            } else if user_message.contains("Directory path: src\n\n") {
+                "## Navigation\nSrc navigation body includes src-directory-index-marker.\n"
+            } else if user_message.contains("Directory path: .\n\n") {
+                "## Navigation\nRoot navigation body includes root-directory-index-marker.\n"
+            } else {
+                "## Navigation\nUnexpected request shape.\n"
+            };
+
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [
+                    {
+                        "message": {
+                            "content": content
+                        }
+                    }
+                ]
+            }))
+        })
+        .expect(expected_calls)
+        .mount(server)
+        .await;
+}
+
+fn provider_user_message(request: &wiremock::Request) -> String {
+    let body: Value = request
+        .body_json()
+        .expect("provider request body should be JSON");
+    body["messages"]
+        .as_array()
+        .expect("provider request should include messages")
+        .iter()
+        .find(|message| message["role"].as_str() == Some("user"))
+        .and_then(|message| message["content"].as_str())
+        .expect("provider request should include a user message")
+        .to_owned()
+}
+
+fn directory_request_message_for<'a>(messages: &'a [String], directory_path: &str) -> &'a str {
+    let needle = format!("Directory path: {directory_path}\n\n");
+    let matches = messages
+        .iter()
+        .filter(|message| message.contains(&needle))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one directory request for `{directory_path}`; messages: {messages:?}"
+    );
+    matches[0]
 }
 
 async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {

@@ -116,14 +116,33 @@ async fn index_requests_provider_summaries_for_recognized_sources_and_directorie
         .collect::<Vec<_>>();
     assert_eq!(leaf_request_bodies.len(), 3);
     assert_eq!(directory_request_bodies.len(), 2);
+    assert_body_mentions(&leaf_request_bodies, "Summarize this source file.");
     assert_body_mentions(&leaf_request_bodies, "README.md");
     assert_body_mentions(&leaf_request_bodies, "src/main.rs");
     assert_body_mentions(&leaf_request_bodies, "notes.txt");
     for forbidden in ["ignored.rs", "debug.log", "index.h.md", "src/main.rs.h.md"] {
         assert_body_omits(&leaf_request_bodies, forbidden);
     }
-    assert_body_mentions(&directory_request_bodies, "src/main.rs.h.md");
-    assert_body_mentions(&directory_request_bodies, "src/index.h.md");
+    assert_body_mentions(
+        &directory_request_bodies,
+        "Generate a directory navigation guide.",
+    );
+    assert_body_mentions(&directory_request_bodies, "Child: README.md.h.md");
+    assert_body_mentions(&directory_request_bodies, "Child: notes.txt.h.md");
+    assert_body_mentions(&directory_request_bodies, "Child: src/main.rs.h.md");
+    assert_body_mentions(&directory_request_bodies, "Child: src/index.h.md");
+    assert_body_mentions(&directory_request_bodies, "Mock summary");
+    for forbidden in ["project docs", "fn main", "operator notes"] {
+        assert_body_omits(&directory_request_bodies, forbidden);
+    }
+    for forbidden in [
+        "ignored.rs",
+        "debug.log",
+        "generated root",
+        "generated leaf",
+    ] {
+        assert_body_omits(&request_bodies, forbidden);
+    }
     for request in requests {
         let body: Value = request
             .body_json()
