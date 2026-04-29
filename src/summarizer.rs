@@ -129,6 +129,12 @@ impl OpenAiCompatibleSummarizer {
     ) -> Result<String> {
         let endpoint = chat_completions_url(&self.provider.base_url);
         let endpoint_display = endpoint.as_str().to_owned();
+        let endpoint_context = "[REDACTED_PROVIDER_ENDPOINT]".to_owned();
+        let redaction_secrets = [
+            self.provider.api_key.as_str(),
+            self.provider.base_url.as_str(),
+            endpoint_display.as_str(),
+        ];
         let body = ChatCompletionsRequest {
             model: self.provider.model.clone(),
             messages: vec![
@@ -151,20 +157,21 @@ impl OpenAiCompatibleSummarizer {
             .json(&body)
             .send()
             .await
-            .map_err(|source| self.transport_error(&endpoint_display, operation, source))?;
+            .map_err(|source| {
+                self.transport_error(&endpoint_context, operation, source, &redaction_secrets)
+            })?;
 
         let status = response.status();
-        let response_body = response
-            .text()
-            .await
-            .map_err(|source| self.transport_error(&endpoint_display, operation, source))?;
+        let response_body = response.text().await.map_err(|source| {
+            self.transport_error(&endpoint_context, operation, source, &redaction_secrets)
+        })?;
 
         if !status.is_success() {
             return Err(KuusiError::ProviderStatus {
                 operation,
-                endpoint: endpoint_display,
+                endpoint: endpoint_context,
                 status: status.as_u16(),
-                body: redacted_provider_snippet(&response_body, &[self.provider.api_key.as_str()]),
+                body: redacted_provider_snippet(&response_body, &redaction_secrets),
             });
         }
 
@@ -172,16 +179,13 @@ impl OpenAiCompatibleSummarizer {
             serde_json::from_str::<ChatCompletionsResponse>(&response_body).map_err(|source| {
                 KuusiError::ProviderInvalidResponse {
                     operation,
-                    endpoint: endpoint_display.clone(),
+                    endpoint: endpoint_context.clone(),
                     reason: source.to_string(),
-                    body: redacted_provider_snippet(
-                        &response_body,
-                        &[self.provider.api_key.as_str()],
-                    ),
+                    body: redacted_provider_snippet(&response_body, &redaction_secrets),
                 }
             })?;
 
-        extract_assistant_content(response, endpoint_display, operation)
+        extract_assistant_content(response, endpoint_context, operation)
     }
 
     fn transport_error(
@@ -189,14 +193,12 @@ impl OpenAiCompatibleSummarizer {
         endpoint: &str,
         operation: &'static str,
         source: reqwest::Error,
+        redaction_secrets: &[&str],
     ) -> KuusiError {
         KuusiError::ProviderTransport {
             operation,
             endpoint: endpoint.to_owned(),
-            message: redacted_provider_snippet(
-                &source.to_string(),
-                &[self.provider.api_key.as_str()],
-            ),
+            message: redacted_provider_snippet(&source.to_string(), redaction_secrets),
         }
     }
 }

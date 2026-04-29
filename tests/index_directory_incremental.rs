@@ -7,7 +7,15 @@ use kuusi::{
     summarizer::{DEFAULT_DIRECTORY_INDEX_PROMPT, DEFAULT_FILE_SUMMARY_PROMPT},
 };
 use predicates::prelude::*;
-use std::{fs, num::NonZeroUsize, path::Path};
+use std::{
+    fs,
+    num::NonZeroUsize,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 use tempfile::{tempdir, TempDir};
 use url::Url;
 use wiremock::{
@@ -79,6 +87,186 @@ async fn unchanged_rerun_skips_current_directory_indexes_without_provider_calls(
         provider_requests(&server).await.len(),
         3,
         "only the initial leaf/src/root provider calls should be recorded"
+    );
+}
+
+#[tokio::test]
+async fn nested_source_change_invalidates_nested_directory_ancestors_to_root() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 10).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config_json(&server));
+    write_project_file(project.path(), "README.md", "# Project\n");
+    write_project_file(project.path(), "src/lib.rs", "pub fn top() {}\n");
+    write_project_file(
+        project.path(),
+        "src/nested/deep.rs",
+        "pub fn deep() -> u8 { 1 }\n",
+    );
+
+    run_index_success(home.path(), project.path());
+    let readme_header_before = read_project_file(project.path(), "README.md.h.md");
+    let lib_header_before = read_project_file(project.path(), "src/lib.rs.h.md");
+    let deep_header_before = read_project_file(project.path(), "src/nested/deep.rs.h.md");
+    let nested_index_before = read_project_file(project.path(), "src/nested/index.h.md");
+    let src_index_before = read_project_file(project.path(), "src/index.h.md");
+    let root_index_before = read_project_file(project.path(), "index.h.md");
+
+    write_project_file(
+        project.path(),
+        "src/nested/deep.rs",
+        "pub fn deep() -> u8 { 2 }\n",
+    );
+    let stdout = run_index_success(home.path(), project.path());
+
+    assert_eq!(
+        readme_header_before,
+        read_project_file(project.path(), "README.md.h.md"),
+        "unchanged root source header should be preserved"
+    );
+    assert_eq!(
+        lib_header_before,
+        read_project_file(project.path(), "src/lib.rs.h.md"),
+        "unchanged sibling source header should be preserved"
+    );
+    assert_ne!(
+        deep_header_before,
+        read_project_file(project.path(), "src/nested/deep.rs.h.md"),
+        "changed nested source header should be regenerated"
+    );
+    assert_ne!(
+        nested_index_before,
+        read_project_file(project.path(), "src/nested/index.h.md"),
+        "changed nested child input should invalidate the nested directory index"
+    );
+    assert_ne!(
+        src_index_before,
+        read_project_file(project.path(), "src/index.h.md"),
+        "changed nested directory index should invalidate the src ancestor index"
+    );
+    assert_ne!(
+        root_index_before,
+        read_project_file(project.path(), "index.h.md"),
+        "changed src directory index should invalidate the root ancestor index"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 1"),
+        "nested source change should request one leaf summary: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 1"),
+        "nested source change should regenerate one leaf header: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 2"),
+        "nested source change should skip two unchanged leaf headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 3"),
+        "nested source change should regenerate nested, src, and root indexes: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 3"),
+        "nested source change should generate all ancestor indexes: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 0"),
+        "nested source change should leave no current ancestor indexes skipped: {stdout}"
+    );
+    assert_safe_stdout(&stdout, &[FAKE_SECRET, SUMMARY_BODY, DIRECTORY_BODY]);
+    assert_eq!(
+        provider_requests(&server).await.len(),
+        10,
+        "initial run should call three leaves plus three directories; nested change should call one leaf plus three directories"
+    );
+}
+
+#[tokio::test]
+async fn root_level_source_change_skips_unaffected_child_directories() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 8).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config_json(&server));
+    write_project_file(project.path(), "README.md", "# Project\n");
+    write_project_file(project.path(), "src/lib.rs", "pub fn top() {}\n");
+    write_project_file(
+        project.path(),
+        "src/nested/deep.rs",
+        "pub fn deep() -> u8 { 1 }\n",
+    );
+
+    run_index_success(home.path(), project.path());
+    let readme_header_before = read_project_file(project.path(), "README.md.h.md");
+    let lib_header_before = read_project_file(project.path(), "src/lib.rs.h.md");
+    let deep_header_before = read_project_file(project.path(), "src/nested/deep.rs.h.md");
+    let nested_index_before = read_project_file(project.path(), "src/nested/index.h.md");
+    let src_index_before = read_project_file(project.path(), "src/index.h.md");
+    let root_index_before = read_project_file(project.path(), "index.h.md");
+
+    write_project_file(
+        project.path(),
+        "README.md",
+        "# Project\n\nUpdated root notes.\n",
+    );
+    let stdout = run_index_success(home.path(), project.path());
+
+    assert_ne!(
+        readme_header_before,
+        read_project_file(project.path(), "README.md.h.md"),
+        "changed root source header should be regenerated"
+    );
+    assert_eq!(
+        lib_header_before,
+        read_project_file(project.path(), "src/lib.rs.h.md"),
+        "unchanged child source header should be preserved"
+    );
+    assert_eq!(
+        deep_header_before,
+        read_project_file(project.path(), "src/nested/deep.rs.h.md"),
+        "unchanged nested source header should be preserved"
+    );
+    assert_eq!(
+        nested_index_before,
+        read_project_file(project.path(), "src/nested/index.h.md"),
+        "unaffected nested directory index should be skipped and preserved"
+    );
+    assert_eq!(
+        src_index_before,
+        read_project_file(project.path(), "src/index.h.md"),
+        "unaffected src directory index should be skipped and preserved"
+    );
+    assert_ne!(
+        root_index_before,
+        read_project_file(project.path(), "index.h.md"),
+        "changed root child input should invalidate only the root directory index"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 1"),
+        "root source change should request one leaf summary: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 2"),
+        "root source change should skip two unchanged leaf headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 1"),
+        "root source change should request only the root directory summary: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 1"),
+        "root source change should generate only the root directory index: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes skipped unchanged: 2"),
+        "root source change should skip unaffected child directory indexes: {stdout}"
+    );
+    assert_safe_stdout(&stdout, &[FAKE_SECRET, SUMMARY_BODY, DIRECTORY_BODY]);
+    assert_eq!(
+        provider_requests(&server).await.len(),
+        8,
+        "initial run should call three leaves plus three directories; root change should call one leaf plus one root directory"
     );
 }
 
@@ -187,6 +375,69 @@ async fn directory_provider_failure_preserves_existing_stale_index() {
     );
 }
 
+#[tokio::test]
+async fn root_directory_provider_failure_preserves_valid_stale_root_index() {
+    let server = MockServer::start().await;
+    mock_provider_success_then_failure(&server, 3, 4).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config_json(&server));
+    write_project_file(project.path(), "README.md", "# Project\n");
+
+    run_index_success(home.path(), project.path());
+    let root_index_before = read_project_file(project.path(), "index.h.md");
+    write_project_file(
+        project.path(),
+        "README.md",
+        "# Project\n\nChanged root content.\n",
+    );
+
+    let output = run_index_failure(&home, &project);
+
+    assert!(
+        output.stdout.is_empty(),
+        "stdout should stay empty when directory regeneration fails: {}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stderr
+            .contains("provider returned non-success status 500"),
+        "stderr should report the provider failure: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("generate directory index"),
+        "stderr should identify the directory generation phase: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("[REDACTED]"),
+        "stderr should redact provider body secrets: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains(FAKE_SECRET),
+        "stderr must not leak provider secrets: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains(&server.uri()),
+        "stderr must not leak raw provider base URLs: {}",
+        output.stderr
+    );
+    assert_eq!(
+        read_project_file(project.path(), "index.h.md"),
+        root_index_before,
+        "provider failure must preserve the valid stale root directory index byte-for-byte"
+    );
+    assert_eq!(
+        provider_requests(&server).await.len(),
+        4,
+        "initial leaf/root calls plus rerun leaf success and root directory failure should be recorded"
+    );
+}
+
 #[test]
 fn unreadable_existing_directory_index_fails_freshness_check_explicitly() {
     let home = tempdir().expect("temp HOME should be created");
@@ -285,6 +536,55 @@ async fn mock_provider_success(server: &MockServer, expected_calls: u64) {
         .expect(expected_calls)
         .mount(server)
         .await;
+}
+
+async fn mock_provider_success_then_failure(
+    server: &MockServer,
+    successful_calls: usize,
+    expected_calls: u64,
+) {
+    let call_count = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |request: &wiremock::Request| {
+            let call_number = call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_number > successful_calls {
+                return ResponseTemplate::new(500).set_body_string(format!(
+                    "directory provider failed for {FAKE_SECRET} at {}",
+                    request.url
+                ));
+            }
+
+            let body = String::from_utf8(request.body.clone())
+                .expect("provider request body should be UTF-8");
+            let content = if body.contains("Generate a directory navigation guide.") {
+                DIRECTORY_BODY
+            } else {
+                SUMMARY_BODY
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [
+                    {
+                        "message": {
+                            "content": content
+                        }
+                    }
+                ]
+            }))
+        })
+        .expect(expected_calls)
+        .mount(server)
+        .await;
+}
+
+fn assert_safe_stdout(stdout: &str, forbidden_values: &[&str]) {
+    for forbidden in forbidden_values {
+        assert!(
+            !stdout.contains(forbidden),
+            "stdout must stay aggregate/redacted; leaked `{forbidden}` in {stdout}"
+        );
+    }
 }
 
 async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {

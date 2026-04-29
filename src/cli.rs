@@ -20,8 +20,8 @@ use crate::{
         FileHeaderMetadata,
     },
     summarizer::{
-        DirectoryIndexRequest, FileSummaryRequest, OpenAiCompatibleSummarizer,
-        DEFAULT_DIRECTORY_INDEX_PROMPT, DEFAULT_FILE_SUMMARY_PROMPT,
+        chat_completions_url, DirectoryIndexRequest, FileSummaryRequest,
+        OpenAiCompatibleSummarizer, DEFAULT_DIRECTORY_INDEX_PROMPT, DEFAULT_FILE_SUMMARY_PROMPT,
     },
     KuusiError, Result,
 };
@@ -167,7 +167,7 @@ fn generate_stale_leaf_headers(
     let provider_summaries_requested = requests.len();
     let summaries = request_provider_summaries(provider.clone(), requests)?;
     let provider_summaries_completed = summaries.len();
-    let redactor = Redactor::new([provider.api_key.as_str()]);
+    let redactor = provider_output_redactor(provider);
     let rendered_headers = pending
         .iter()
         .zip(summaries.iter())
@@ -215,7 +215,7 @@ fn generate_directory_indexes(
             source,
         })?;
     let summarizer = OpenAiCompatibleSummarizer::new(provider.clone());
-    let redactor = Redactor::new([provider.api_key.as_str()]);
+    let redactor = provider_output_redactor(provider);
     let mut provider_summaries_requested = 0;
     let mut provider_summaries_completed = 0;
     let mut directory_indexes_generated = 0;
@@ -341,6 +341,15 @@ fn stable_directory_path(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+fn provider_output_redactor(provider: &ProviderConfig) -> Redactor {
+    let endpoint = chat_completions_url(&provider.base_url);
+    Redactor::new([
+        provider.api_key.as_str(),
+        provider.base_url.as_str(),
+        endpoint.as_str(),
+    ])
 }
 
 fn existing_leaf_header_is_current(source: &SourceFile, provider: &ProviderConfig) -> Result<bool> {
