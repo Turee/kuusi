@@ -1,6 +1,7 @@
 use assert_cmd::Command;
 use kuusi::{
     config::ProviderConfig,
+    directory_index::parse_directory_index,
     discovery::{SourceFile, SourceFileType},
     header::{current_file_header_metadata, parse_file_header, render_file_header},
     summarizer::DEFAULT_FILE_SUMMARY_PROMPT,
@@ -25,7 +26,7 @@ fn kuusi() -> Command {
 #[tokio::test]
 async fn first_run_generates_leaf_header_with_front_matter_and_body_sections() {
     let server = MockServer::start().await;
-    mock_provider_success(&server, 1, SUMMARY_BODY).await;
+    mock_provider_success(&server, 3, SUMMARY_BODY).await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
     let source = "pub fn answer() -> u8 { 42 }\n";
@@ -53,6 +54,18 @@ async fn first_run_generates_leaf_header_with_front_matter_and_body_sections() {
     assert!(
         stdout.contains("leaf headers skipped unchanged: 0"),
         "stdout should report unchanged skips: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 2"),
+        "stdout should report requested directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries completed: 2"),
+        "stdout should report completed directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 2"),
+        "stdout should report generated directory indexes: {stdout}"
     );
     assert_safe_stdout(&stdout, &[FAKE_SECRET, source, SUMMARY_BODY, "src/lib.rs"]);
 
@@ -83,13 +96,90 @@ async fn first_run_generates_leaf_header_with_front_matter_and_body_sections() {
     let front_matter = front_matter(&rendered);
     assert!(!front_matter.contains(FAKE_SECRET));
     assert!(!front_matter.contains(&server.uri()));
-    assert_directory_indexes_absent(project.path());
+
+    let src_index = parse_directory_index(&read_project_file(project.path(), "src/index.h.md"))
+        .expect("src directory index should parse");
+    assert_eq!(src_index.metadata.kind, "directory");
+    assert_eq!(src_index.metadata.directory_path, "src");
+    assert!(!src_index.metadata.child_input_hash.trim().is_empty());
+
+    let root_index = parse_directory_index(&read_project_file(project.path(), "index.h.md"))
+        .expect("root directory index should parse");
+    assert_eq!(root_index.metadata.kind, "directory");
+    assert_eq!(root_index.metadata.directory_path, ".");
+    assert!(!root_index.metadata.child_input_hash.trim().is_empty());
 }
 
 #[tokio::test]
-async fn unchanged_rerun_skips_leaf_header_without_contacting_provider() {
+async fn nested_sources_generate_child_directory_indexes_before_root() {
     let server = MockServer::start().await;
-    mock_provider_success(&server, 1, SUMMARY_BODY).await;
+    mock_provider_success(&server, 6, "## Navigation\nProvider body preserved.\n").await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(project.path(), "README.md", "# Project\n");
+    write_project_file(project.path(), "src/lib.rs", "pub mod nested;\n");
+    write_project_file(project.path(), "src/nested/deep.rs", "pub fn deep() {}\n");
+
+    let stdout = run_index_success(home.path(), project.path());
+
+    assert!(
+        stdout.contains("directory provider summaries requested: 3"),
+        "stdout should report requested directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries completed: 3"),
+        "stdout should report completed directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 3"),
+        "stdout should report generated directory indexes: {stdout}"
+    );
+
+    for (relative_path, directory_path) in [
+        ("src/nested/index.h.md", "src/nested"),
+        ("src/index.h.md", "src"),
+        ("index.h.md", "."),
+    ] {
+        let rendered = read_project_file(project.path(), relative_path);
+        let parsed = parse_directory_index(&rendered).expect("directory index should parse");
+        assert_eq!(parsed.metadata.kind, "directory");
+        assert_eq!(parsed.metadata.directory_path, directory_path);
+        assert!(!parsed.metadata.child_input_hash.trim().is_empty());
+        assert!(
+            parsed.body.contains("Provider body preserved."),
+            "provider body should be preserved for {relative_path}: {}",
+            parsed.body
+        );
+        let front_matter = front_matter(&rendered);
+        assert!(!front_matter.contains(FAKE_SECRET));
+        assert!(!front_matter.contains(&server.uri()));
+    }
+
+    let requests = provider_requests(&server).await;
+    let directory_request_bodies = requests
+        .iter()
+        .map(|request| {
+            String::from_utf8(request.body.clone()).expect("request body should be UTF-8")
+        })
+        .filter(|body| body.contains("Generate a directory navigation guide."))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        directory_request_bodies.len(),
+        3,
+        "three directory provider requests should be made"
+    );
+    assert!(directory_request_bodies[0].contains("Directory path: src/nested"));
+    assert!(directory_request_bodies[1].contains("Directory path: src"));
+    assert!(directory_request_bodies[1].contains("Child: src/nested/index.h.md"));
+    assert!(directory_request_bodies[2].contains("Directory path: ."));
+    assert!(directory_request_bodies[2].contains("Child: src/index.h.md"));
+}
+
+#[tokio::test]
+async fn unchanged_rerun_skips_leaf_header_without_contacting_provider_for_leaf_summary() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 5, SUMMARY_BODY).await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
     write_default_config(home.path(), &provider_config(&server, None));
@@ -125,17 +215,25 @@ async fn unchanged_rerun_skips_leaf_header_without_contacting_provider() {
         stdout.contains("leaf headers skipped unchanged: 1"),
         "unchanged rerun should report one skipped header: {stdout}"
     );
+    assert!(
+        stdout.contains("directory provider summaries requested: 2"),
+        "directory indexes should regenerate on unchanged rerun: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 2"),
+        "directory indexes should be regenerated on unchanged rerun: {stdout}"
+    );
     assert_eq!(
         provider_requests(&server).await.len(),
-        1,
-        "second unchanged run should not contact the provider"
+        5,
+        "first run should call once for leaf plus two directories; second run should regenerate two directories only"
     );
 }
 
 #[tokio::test]
 async fn modifying_one_source_regenerates_only_that_leaf_header() {
     let server = MockServer::start().await;
-    mock_provider_success(&server, 3, SUMMARY_BODY).await;
+    mock_provider_success(&server, 7, SUMMARY_BODY).await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
     write_default_config(home.path(), &provider_config(&server, None));
@@ -173,8 +271,8 @@ async fn modifying_one_source_regenerates_only_that_leaf_header() {
     );
     assert_eq!(
         provider_requests(&server).await.len(),
-        3,
-        "first run should call twice and changed-file rerun once"
+        7,
+        "first run should call twice for leaves plus two directories; changed-file rerun should call once for leaf plus two directories"
     );
 }
 
@@ -183,7 +281,7 @@ async fn provider_secret_is_redacted_from_generated_markdown_body() {
     let server = MockServer::start().await;
     mock_provider_success(
         &server,
-        1,
+        3,
         &format!(
             "## Purpose\nProvider mentioned {FAKE_SECRET}.\n\n## Inputs\nNone.\n\n## Outputs\nNone.\n\n## State mutations\nNone.\n"
         ),
@@ -210,12 +308,21 @@ async fn provider_secret_is_redacted_from_generated_markdown_body() {
         !rendered.contains(FAKE_SECRET),
         "generated markdown must not leak provider API key: {rendered}"
     );
+    let root_index = read_project_file(project.path(), "index.h.md");
+    assert!(
+        root_index.contains("[REDACTED]"),
+        "directory markdown should contain redaction marker: {root_index}"
+    );
+    assert!(
+        !root_index.contains(FAKE_SECRET),
+        "directory markdown must not leak provider API key: {root_index}"
+    );
 }
 
 #[tokio::test]
 async fn malformed_existing_leaf_header_is_stale_and_replaced_after_provider_success() {
     let server = MockServer::start().await;
-    mock_provider_success(&server, 1, SUMMARY_BODY).await;
+    mock_provider_success(&server, 3, SUMMARY_BODY).await;
     let home = tempdir().expect("temp HOME should be created");
     let project = tempdir().expect("temp project should be created");
     write_default_config(home.path(), &provider_config(&server, None));
@@ -395,25 +502,6 @@ fn assert_safe_stdout(stdout: &str, forbidden: &[&str]) {
             !stdout.contains(value),
             "stdout must stay aggregate-only and safe; leaked `{value}` in {stdout}"
         );
-    }
-}
-
-fn assert_directory_indexes_absent(project: &Path) {
-    let mut stack = vec![project.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).expect("project directory should be readable") {
-            let entry = entry.expect("project directory entry should be readable");
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            assert_ne!(
-                path.file_name().and_then(|file_name| file_name.to_str()),
-                Some("index.h.md"),
-                "index should not create directory index headers"
-            );
-        }
     }
 }
 

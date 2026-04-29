@@ -16,7 +16,7 @@ fn kuusi() -> Command {
 }
 
 #[tokio::test]
-async fn index_requests_one_provider_summary_per_recognized_non_generated_source() {
+async fn index_requests_provider_summaries_for_recognized_sources_and_directories() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -29,7 +29,7 @@ async fn index_requests_one_provider_summary_per_recognized_non_generated_source
                 }
             ]
         })))
-        .expect(3)
+        .expect(5)
         .mount(&server)
         .await;
     let home = tempdir().expect("temp HOME should be created");
@@ -95,8 +95,8 @@ async fn index_requests_one_provider_summary_per_recognized_non_generated_source
     let requests = provider_requests(&server).await;
     assert_eq!(
         requests.len(),
-        3,
-        "provider should receive exactly three requests"
+        5,
+        "provider should receive three leaf requests plus two directory requests"
     );
     let request_bodies = requests
         .iter()
@@ -104,12 +104,26 @@ async fn index_requests_one_provider_summary_per_recognized_non_generated_source
             String::from_utf8(request.body.clone()).expect("request body should be UTF-8")
         })
         .collect::<Vec<_>>();
-    assert_body_mentions(&request_bodies, "README.md");
-    assert_body_mentions(&request_bodies, "src/main.rs");
-    assert_body_mentions(&request_bodies, "notes.txt");
+    let leaf_request_bodies = request_bodies
+        .iter()
+        .filter(|body| body.contains("Summarize this source file."))
+        .cloned()
+        .collect::<Vec<_>>();
+    let directory_request_bodies = request_bodies
+        .iter()
+        .filter(|body| body.contains("Generate a directory navigation guide."))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(leaf_request_bodies.len(), 3);
+    assert_eq!(directory_request_bodies.len(), 2);
+    assert_body_mentions(&leaf_request_bodies, "README.md");
+    assert_body_mentions(&leaf_request_bodies, "src/main.rs");
+    assert_body_mentions(&leaf_request_bodies, "notes.txt");
     for forbidden in ["ignored.rs", "debug.log", "index.h.md", "src/main.rs.h.md"] {
-        assert_body_omits(&request_bodies, forbidden);
+        assert_body_omits(&leaf_request_bodies, forbidden);
     }
+    assert_body_mentions(&directory_request_bodies, "src/main.rs.h.md");
+    assert_body_mentions(&directory_request_bodies, "src/index.h.md");
     for request in requests {
         let body: Value = request
             .body_json()
@@ -122,6 +136,7 @@ async fn index_requests_one_provider_summary_per_recognized_non_generated_source
             "index.h.md",
             "README.md.h.md",
             "notes.txt.h.md",
+            "src/index.h.md",
             "src/main.rs.h.md",
         ],
     );
@@ -165,6 +180,14 @@ async fn index_with_zero_sources_reports_zero_and_does_not_call_provider() {
     assert!(
         stdout.contains("leaf headers skipped unchanged: 0"),
         "stdout should report zero skipped headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 0"),
+        "stdout should report zero requested directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 0"),
+        "stdout should report zero generated directory indexes: {stdout}"
     );
     assert!(
         provider_requests(&server).await.is_empty(),
@@ -233,7 +256,7 @@ async fn index_provider_failure_redacts_secret_and_does_not_claim_completion_or_
 }
 
 #[tokio::test]
-async fn index_success_creates_leaf_headers_without_directory_indexes() {
+async fn index_success_creates_leaf_headers_and_directory_indexes() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -246,7 +269,7 @@ async fn index_success_creates_leaf_headers_without_directory_indexes() {
                 }
             ]
         })))
-        .expect(2)
+        .expect(5)
         .mount(&server)
         .await;
     let home = tempdir().expect("temp HOME should be created");
@@ -263,7 +286,16 @@ async fn index_success_creates_leaf_headers_without_directory_indexes() {
         .success()
         .stderr(predicate::str::is_empty());
 
-    assert_header_files(project.path(), &["docs/guide.md.h.md", "src/lib.rs.h.md"]);
+    assert_header_files(
+        project.path(),
+        &[
+            "docs/guide.md.h.md",
+            "docs/index.h.md",
+            "index.h.md",
+            "src/index.h.md",
+            "src/lib.rs.h.md",
+        ],
+    );
 }
 
 async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {

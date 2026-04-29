@@ -69,8 +69,16 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
         "empty project should report zero unchanged skips: {stdout}"
     );
     assert!(
-        stdout.contains("directory-index phase not run in S04"),
-        "stdout should avoid claiming directory-index generation: {stdout}"
+        stdout.contains("directory provider summaries requested: 0"),
+        "empty project should report zero requested directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries completed: 0"),
+        "empty project should report zero completed directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 0"),
+        "empty project should report zero generated directory indexes: {stdout}"
     );
     for forbidden in ["provider call", "indexed"] {
         assert!(
@@ -96,7 +104,7 @@ async fn index_with_valid_config_reports_discovered_source_count_without_listing
                 }
             ]
         })))
-        .expect(3)
+        .expect(5)
         .mount(&server)
         .await;
     let home = tempdir().expect("temp HOME should be created");
@@ -158,6 +166,18 @@ async fn index_with_valid_config_reports_discovered_source_count_without_listing
     assert!(
         stdout.contains("leaf headers skipped unchanged: 0"),
         "stdout should report unchanged leaf-header skips: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 2"),
+        "stdout should report requested directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries completed: 2"),
+        "stdout should report completed directory summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory indexes generated: 2"),
+        "stdout should report generated directory indexes: {stdout}"
     );
     for forbidden in [
         FAKE_SECRET,
