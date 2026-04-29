@@ -1,0 +1,10 @@
+pub mod cli;
+pub mod config;
+pub mod diagnostics;
+
+pub use diagnostics::{KuusiError, Result};
+
+pub fn run() -> Result<()> {
+    let cli = cli::Cli::parse_from_env();
+    cli::run(cli)
+}
