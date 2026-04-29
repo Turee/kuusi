@@ -4,7 +4,12 @@ fn main() -> ExitCode {
     match kuusi::run() {
         Ok(output) => {
             print!("{}", output.stdout);
-            ExitCode::SUCCESS
+            eprint!("{}", output.stderr);
+            if output.success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(error) => {
             eprintln!("{error}");

@@ -100,6 +100,25 @@ impl OpenAiCompatibleSummarizer {
             .await
     }
 
+    pub async fn summarize_file_results_bounded<I>(
+        &self,
+        requests: I,
+        limit: NonZeroUsize,
+    ) -> Vec<(PathBuf, Result<String>)>
+    where
+        I: IntoIterator<Item = FileSummaryRequest>,
+    {
+        stream::iter(requests)
+            .map(|request| async move {
+                let path = request.path.clone();
+                let result = self.summarize_file(&request).await;
+                (path, result)
+            })
+            .buffered(limit.get())
+            .collect()
+            .await
+    }
+
     pub async fn summarize_file(&self, request: &FileSummaryRequest) -> Result<String> {
         self.send_chat_completion(
             SOURCE_FILE_SUMMARY_OPERATION,
@@ -130,10 +149,12 @@ impl OpenAiCompatibleSummarizer {
         let endpoint = chat_completions_url(&self.provider.base_url);
         let endpoint_display = endpoint.as_str().to_owned();
         let endpoint_context = "[REDACTED_PROVIDER_ENDPOINT]".to_owned();
+        let provider_origin = self.provider.base_url.origin().ascii_serialization();
         let redaction_secrets = [
             self.provider.api_key.as_str(),
             self.provider.base_url.as_str(),
             endpoint_display.as_str(),
+            provider_origin.as_str(),
         ];
         let body = ChatCompletionsRequest {
             model: self.provider.model.clone(),

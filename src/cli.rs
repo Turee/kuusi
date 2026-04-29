@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -50,6 +51,25 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOutput {
     pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexWorkFailure {
+    pub phase: String,
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl IndexWorkFailure {
+    fn new(phase: impl Into<String>, path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self {
+            phase: phase.into(),
+            path: path.into(),
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +85,7 @@ pub struct IndexStartupStatus {
     pub directory_provider_summaries_completed: usize,
     pub directory_indexes_generated: usize,
     pub directory_indexes_skipped_unchanged: usize,
-    pub failures: usize,
+    pub failures: Vec<IndexWorkFailure>,
 }
 
 impl IndexStartupStatus {
@@ -78,8 +98,11 @@ pub fn run(cli: Cli) -> Result<CliOutput> {
     match cli.command {
         Command::Index => {
             let status = run_index()?;
+            let success = status.failures.is_empty();
             Ok(CliOutput {
                 stdout: format_index_status(&status),
+                stderr: format_index_failures(&status.failures),
+                success,
             })
         }
     }
@@ -91,9 +114,18 @@ pub fn run_index() -> Result<IndexStartupStatus> {
     let project_root =
         std::env::current_dir().map_err(|source| KuusiError::ProjectRootUnavailable { source })?;
     let source_files = discover_sources(&project_root)?;
-    let leaf_generation = generate_stale_leaf_headers(&config.provider, &source_files)?;
-    let directory_generation =
-        generate_directory_indexes(&project_root, &config.provider, &source_files)?;
+    let leaf_generation =
+        generate_stale_leaf_headers(&project_root, &config.provider, &source_files)?;
+    let directory_generation = generate_directory_indexes(
+        &project_root,
+        &config.provider,
+        &source_files,
+        &leaf_generation.failed_leaf_sources,
+    )?;
+
+    let mut failures = leaf_generation.failures;
+    failures.extend(directory_generation.failures);
+    sort_failures(&mut failures);
 
     Ok(IndexStartupStatus {
         project_root,
@@ -107,7 +139,7 @@ pub fn run_index() -> Result<IndexStartupStatus> {
         directory_indexes_generated: directory_generation.directory_indexes_generated,
         directory_indexes_skipped_unchanged: directory_generation
             .directory_indexes_skipped_unchanged,
-        failures: 0,
+        failures,
         source_files,
     })
 }
@@ -124,6 +156,8 @@ struct LeafHeaderGenerationStatus {
     provider_summaries_completed: usize,
     leaf_headers_generated: usize,
     leaf_headers_skipped_unchanged: usize,
+    failures: Vec<IndexWorkFailure>,
+    failed_leaf_sources: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,14 +166,18 @@ struct DirectoryIndexGenerationStatus {
     provider_summaries_completed: usize,
     directory_indexes_generated: usize,
     directory_indexes_skipped_unchanged: usize,
+    failures: Vec<IndexWorkFailure>,
 }
 
 fn generate_stale_leaf_headers(
+    project_root: &Path,
     provider: &ProviderConfig,
     source_files: &[SourceFile],
 ) -> Result<LeafHeaderGenerationStatus> {
     let mut pending = Vec::new();
     let mut skipped_unchanged = 0;
+    let mut failures = Vec::new();
+    let mut failed_leaf_sources = BTreeSet::new();
 
     for source in source_files {
         if existing_leaf_header_is_current(source, provider)? {
@@ -159,38 +197,85 @@ fn generate_stale_leaf_headers(
             provider_summaries_completed: 0,
             leaf_headers_generated: 0,
             leaf_headers_skipped_unchanged: skipped_unchanged,
+            failures,
+            failed_leaf_sources,
         });
     }
 
-    let requests = pending
-        .iter()
-        .map(|pending| file_summary_request(&pending.source))
-        .collect::<Result<Vec<_>>>()?;
-    let provider_summaries_requested = requests.len();
-    let summaries = request_provider_summaries(provider.clone(), requests)?;
-    let provider_summaries_completed = summaries.len();
-    let redactor = provider_output_redactor(provider);
-    let rendered_headers = pending
-        .iter()
-        .zip(summaries.iter())
-        .map(|(pending, summary)| {
-            let redacted_summary = redactor.redact(summary);
-            (
-                leaf_header_path(&pending.source.absolute_path),
-                render_file_header(&pending.metadata, &redacted_summary),
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut pending_by_path = BTreeMap::new();
+    let mut requests = Vec::new();
+    for pending_leaf in pending {
+        match file_summary_request(&pending_leaf.source) {
+            Ok(request) => {
+                pending_by_path.insert(pending_leaf.source.relative_path.clone(), pending_leaf);
+                requests.push(request);
+            }
+            Err(error) => {
+                failed_leaf_sources.insert(pending_leaf.source.relative_path.clone());
+                failures.push(IndexWorkFailure::new(
+                    "leaf-source-read",
+                    pending_leaf.source.relative_path.clone(),
+                    safe_error_message(project_root, provider, &error),
+                ));
+            }
+        }
+    }
 
-    for (path, contents) in &rendered_headers {
-        write_generated_file(path, contents, "replace generated leaf header")?;
+    let provider_summaries_requested = requests.len();
+    let summary_results = request_provider_summary_results(provider.clone(), requests)?;
+    let redactor = provider_output_redactor(provider);
+    let mut provider_summaries_completed = 0;
+    let mut leaf_headers_generated = 0;
+
+    for (path, summary_result) in summary_results {
+        let Some(pending_leaf) = pending_by_path.remove(&path) else {
+            failures.push(IndexWorkFailure::new(
+                "leaf-provider",
+                path.clone(),
+                "provider returned a summary for an untracked source path",
+            ));
+            failed_leaf_sources.insert(path);
+            continue;
+        };
+
+        match summary_result {
+            Ok(summary) => {
+                provider_summaries_completed += 1;
+                let redacted_summary = redactor.redact(&summary);
+                let output_path = leaf_header_path(&pending_leaf.source.absolute_path);
+                let rendered = render_file_header(&pending_leaf.metadata, &redacted_summary);
+                if let Err(error) =
+                    write_generated_file(&output_path, rendered, "replace generated leaf header")
+                {
+                    failed_leaf_sources.insert(pending_leaf.source.relative_path.clone());
+                    failures.push(IndexWorkFailure::new(
+                        "leaf-write",
+                        leaf_header_path(&pending_leaf.source.relative_path),
+                        safe_error_message(project_root, provider, &error),
+                    ));
+                    continue;
+                }
+
+                leaf_headers_generated += 1;
+            }
+            Err(error) => {
+                failed_leaf_sources.insert(pending_leaf.source.relative_path.clone());
+                failures.push(IndexWorkFailure::new(
+                    "leaf-provider",
+                    pending_leaf.source.relative_path,
+                    safe_error_message(project_root, provider, &error),
+                ));
+            }
+        }
     }
 
     Ok(LeafHeaderGenerationStatus {
         provider_summaries_requested,
         provider_summaries_completed,
-        leaf_headers_generated: rendered_headers.len(),
+        leaf_headers_generated,
         leaf_headers_skipped_unchanged: skipped_unchanged,
+        failures,
+        failed_leaf_sources,
     })
 }
 
@@ -198,6 +283,7 @@ fn generate_directory_indexes(
     project_root: &Path,
     provider: &ProviderConfig,
     source_files: &[SourceFile],
+    failed_leaf_sources: &BTreeSet<PathBuf>,
 ) -> Result<DirectoryIndexGenerationStatus> {
     let directories = candidate_directory_order(source_files);
     if directories.is_empty() {
@@ -206,6 +292,7 @@ fn generate_directory_indexes(
             provider_summaries_completed: 0,
             directory_indexes_generated: 0,
             directory_indexes_skipped_unchanged: 0,
+            failures: Vec::new(),
         });
     }
 
@@ -222,22 +309,82 @@ fn generate_directory_indexes(
     let mut provider_summaries_completed = 0;
     let mut directory_indexes_generated = 0;
     let mut directory_indexes_skipped_unchanged = 0;
+    let mut failures = Vec::new();
+    let mut blocked_directories = BTreeSet::new();
 
     for directory in &directories {
-        let child_inputs =
-            direct_child_directory_inputs(project_root, source_files, &directories, directory)?;
+        let output_path = project_root.join(directory_index_path(directory));
+        let relative_output_path = directory_index_path(directory);
+
+        if let Some(failed_child) = failed_child_leaf(source_files, directory, failed_leaf_sources)
+        {
+            blocked_directories.insert(directory.clone());
+            failures.push(IndexWorkFailure::new(
+                "directory-child-blocked",
+                relative_output_path,
+                format!(
+                    "skipped directory index because child leaf header generation failed for {}",
+                    failed_child.display()
+                ),
+            ));
+            continue;
+        }
+
+        if let Some(blocked_child_directory) =
+            blocked_child_directory(&directories, directory, &blocked_directories)
+        {
+            blocked_directories.insert(directory.clone());
+            failures.push(IndexWorkFailure::new(
+                "directory-child-blocked",
+                relative_output_path,
+                format!(
+                    "skipped directory index because child directory index generation failed for {}",
+                    directory_index_path(&blocked_child_directory).display()
+                ),
+            ));
+            continue;
+        }
+
+        let child_inputs = match direct_child_directory_inputs(
+            project_root,
+            source_files,
+            &directories,
+            directory,
+        ) {
+            Ok(child_inputs) => child_inputs,
+            Err(error) => {
+                blocked_directories.insert(directory.clone());
+                failures.push(IndexWorkFailure::new(
+                    "directory-child-read",
+                    relative_output_path,
+                    safe_error_message(project_root, provider, &error),
+                ));
+                continue;
+            }
+        };
         let child_input_hash = directory_child_input_hash(
             child_inputs
                 .iter()
                 .map(|(path, markdown)| (path.as_path(), markdown.as_str())),
         );
-        let output_path = project_root.join(directory_index_path(directory));
-        if existing_directory_index_is_current(
+        let is_current = match existing_directory_index_is_current(
             &output_path,
             directory,
             provider,
             &child_input_hash,
-        )? {
+        ) {
+            Ok(is_current) => is_current,
+            Err(error) => {
+                blocked_directories.insert(directory.clone());
+                failures.push(IndexWorkFailure::new(
+                    "directory-read",
+                    relative_output_path,
+                    safe_error_message(project_root, provider, &error),
+                ));
+                continue;
+            }
+        };
+        if is_current {
             directory_indexes_skipped_unchanged += 1;
             continue;
         }
@@ -250,7 +397,19 @@ fn generate_directory_indexes(
         );
 
         provider_summaries_requested += 1;
-        let provider_markdown = runtime.block_on(summarizer.summarize_directory_index(&request))?;
+        let provider_markdown =
+            match runtime.block_on(summarizer.summarize_directory_index(&request)) {
+                Ok(markdown) => markdown,
+                Err(error) => {
+                    blocked_directories.insert(directory.clone());
+                    failures.push(IndexWorkFailure::new(
+                        "directory-provider",
+                        relative_output_path,
+                        safe_error_message(project_root, provider, &error),
+                    ));
+                    continue;
+                }
+            };
         provider_summaries_completed += 1;
 
         let metadata = current_directory_index_metadata(
@@ -261,11 +420,19 @@ fn generate_directory_indexes(
         );
         let redacted_markdown = redactor.redact(&provider_markdown);
         let rendered = render_directory_index(&metadata, &redacted_markdown);
-        write_generated_file(
+        if let Err(error) = write_generated_file(
             &output_path,
             rendered,
             "atomically write generated directory index",
-        )?;
+        ) {
+            blocked_directories.insert(directory.clone());
+            failures.push(IndexWorkFailure::new(
+                "directory-write",
+                relative_output_path,
+                safe_error_message(project_root, provider, &error),
+            ));
+            continue;
+        }
         directory_indexes_generated += 1;
     }
 
@@ -274,6 +441,7 @@ fn generate_directory_indexes(
         provider_summaries_completed,
         directory_indexes_generated,
         directory_indexes_skipped_unchanged,
+        failures,
     })
 }
 
@@ -345,12 +513,41 @@ fn stable_directory_path(path: &Path) -> PathBuf {
     }
 }
 
+fn failed_child_leaf(
+    source_files: &[SourceFile],
+    directory: &Path,
+    failed_leaf_sources: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    source_files
+        .iter()
+        .filter(|source| source_parent_directory(source) == directory)
+        .map(|source| source.relative_path.clone())
+        .find(|relative_path| failed_leaf_sources.contains(relative_path))
+}
+
+fn blocked_child_directory(
+    candidate_directories: &[PathBuf],
+    directory: &Path,
+    blocked_directories: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    candidate_directories
+        .iter()
+        .filter(|child_directory| {
+            *child_directory != Path::new(".")
+                && child_directory_parent(child_directory) == directory
+        })
+        .find(|child_directory| blocked_directories.contains(*child_directory))
+        .cloned()
+}
+
 fn provider_output_redactor(provider: &ProviderConfig) -> Redactor {
     let endpoint = chat_completions_url(&provider.base_url);
+    let provider_origin = provider.base_url.origin().ascii_serialization();
     Redactor::new([
         provider.api_key.as_str(),
         provider.base_url.as_str(),
         endpoint.as_str(),
+        provider_origin.as_str(),
     ])
 }
 
@@ -403,10 +600,10 @@ fn existing_directory_index_is_current(
     ))
 }
 
-fn request_provider_summaries(
+fn request_provider_summary_results(
     provider: ProviderConfig,
     requests: Vec<FileSummaryRequest>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(PathBuf, Result<String>)>> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -421,11 +618,11 @@ fn request_provider_summaries(
         })?;
     let summarizer = OpenAiCompatibleSummarizer::new(provider);
 
-    runtime.block_on(async move {
+    Ok(runtime.block_on(async move {
         summarizer
-            .summarize_files_bounded(requests, parallelism)
+            .summarize_file_results_bounded(requests, parallelism)
             .await
-    })
+    }))
 }
 
 fn file_summary_request(source_file: &SourceFile) -> Result<FileSummaryRequest> {
@@ -444,6 +641,28 @@ fn file_summary_request(source_file: &SourceFile) -> Result<FileSummaryRequest> 
     ))
 }
 
+fn safe_error_message(
+    project_root: &Path,
+    provider: &ProviderConfig,
+    error: &KuusiError,
+) -> String {
+    let mut message = provider_output_redactor(provider).redact(&error.to_string());
+    let root = project_root.display().to_string();
+    if !root.is_empty() {
+        message = message.replace(&root, ".");
+    }
+    message
+}
+
+fn sort_failures(failures: &mut [IndexWorkFailure]) {
+    failures.sort_by(|left, right| {
+        left.phase
+            .cmp(&right.phase)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.message.cmp(&right.message))
+    });
+}
+
 fn format_index_status(status: &IndexStartupStatus) -> String {
     format!(
         "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}; directory indexes skipped unchanged: {}; failures: {}\n",
@@ -458,6 +677,30 @@ fn format_index_status(status: &IndexStartupStatus) -> String {
         status.directory_provider_summaries_completed,
         status.directory_indexes_generated,
         status.directory_indexes_skipped_unchanged,
-        status.failures
+        status.failures.len()
     )
+}
+
+fn format_index_failures(failures: &[IndexWorkFailure]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+
+    let mut sorted = failures.to_vec();
+    sort_failures(&mut sorted);
+    let mut output = String::from("kuusi index failed work:\n");
+    let mut current_phase: Option<&str> = None;
+    for failure in &sorted {
+        if current_phase != Some(failure.phase.as_str()) {
+            current_phase = Some(failure.phase.as_str());
+            output.push_str(&format!("phase: {}\n", failure.phase));
+        }
+        output.push_str(&format!(
+            "  - {}: {}\n",
+            failure.path.display(),
+            failure.message
+        ));
+    }
+
+    output
 }

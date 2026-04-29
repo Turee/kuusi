@@ -272,8 +272,24 @@ async fn index_provider_failure_redacts_secret_and_does_not_claim_completion_or_
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
 
     assert!(
-        stdout.is_empty(),
-        "stdout should be empty on provider failure: {stdout}"
+        stdout.contains("provider summaries requested: 1"),
+        "stdout should report the attempted stale leaf summary: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 0"),
+        "stdout should not claim the failed provider summary completed: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 0"),
+        "stdout should not claim failed leaf generation: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 0"),
+        "stdout should not attempt directory provider work after child leaf failure: {stdout}"
+    );
+    assert!(
+        stdout.contains("failures: 3"),
+        "stdout should report leaf, child directory block, and root block failures: {stdout}"
     );
     assert!(
         stderr.contains("provider returned non-success status 500"),
@@ -292,7 +308,7 @@ async fn index_provider_failure_redacts_secret_and_does_not_claim_completion_or_
         "stderr must not leak source contents: {stderr}"
     );
     assert!(
-        !stdout.contains("provider summaries completed"),
+        !stdout.contains("provider summaries completed: 1"),
         "stdout must not claim provider completion on failure: {stdout}"
     );
     assert_no_header_files(project.path());

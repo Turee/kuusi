@@ -395,8 +395,32 @@ async fn root_directory_provider_failure_preserves_valid_stale_root_index() {
     let output = run_index_failure(&home, &project);
 
     assert!(
-        output.stdout.is_empty(),
-        "stdout should stay empty when directory regeneration fails: {}",
+        output.stdout.contains("provider summaries requested: 1"),
+        "stdout should report regenerated leaf provider work before directory failure: {}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("provider summaries completed: 1"),
+        "stdout should report successful leaf provider work before directory failure: {}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("directory provider summaries requested: 1"),
+        "stdout should report the attempted root directory provider work: {}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("directory provider summaries completed: 0"),
+        "stdout should not claim failed root directory provider completion: {}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("failures: 1"),
+        "stdout should count the root directory provider failure: {}",
         output.stdout
     );
     assert!(
@@ -470,8 +494,15 @@ fn unreadable_existing_directory_index_fails_freshness_check_explicitly() {
         output.stderr
     );
     assert!(
-        output.stdout.is_empty(),
-        "stdout should stay empty on failure: {}",
+        output
+            .stdout
+            .contains("directory provider summaries requested: 0"),
+        "stdout should not attempt provider work after freshness-read failure: {}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("failures: 2"),
+        "stdout should count the directory read failure and blocked root: {}",
         output.stdout
     );
 }

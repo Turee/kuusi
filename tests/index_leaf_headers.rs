@@ -410,7 +410,7 @@ async fn provider_failure_preserves_current_headers_and_writes_no_new_headers() 
             ResponseTemplate::new(500)
                 .set_body_string(format!("provider failed for bearer {FAKE_SECRET}")),
         )
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     let home = tempdir().expect("temp HOME should be created");
@@ -434,8 +434,32 @@ async fn provider_failure_preserves_current_headers_and_writes_no_new_headers() 
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
 
     assert!(
-        stdout.is_empty(),
-        "stdout should be empty on failure: {stdout}"
+        stdout.contains("provider summaries requested: 1"),
+        "stdout should report the attempted stale leaf summary: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 0"),
+        "stdout should not claim the failed provider summary completed: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 0"),
+        "stdout should not claim failed leaf generation: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 1"),
+        "stdout should report the preserved current header: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries requested: 1"),
+        "stdout should report independent directory provider work attempted before failure: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory provider summaries completed: 0"),
+        "stdout should not claim failed directory provider work completed: {stdout}"
+    );
+    assert!(
+        stdout.contains("failures: 3"),
+        "stdout should report leaf, directory provider, and blocked root failures: {stdout}"
     );
     assert!(
         stderr.contains("provider returned non-success status 500"),
