@@ -3,7 +3,9 @@ use std::{num::NonZeroUsize, path::Path};
 use kuusi::{
     config::ProviderConfig,
     diagnostics::REDACTED_SECRET,
-    summarizer::{chat_completions_url, FileSummaryRequest, OpenAiCompatibleSummarizer},
+    summarizer::{
+        chat_completions_url, DirectoryIndexRequest, FileSummaryRequest, OpenAiCompatibleSummarizer,
+    },
     KuusiError,
 };
 use serde_json::json;
@@ -77,6 +79,252 @@ async fn summarize_file_sends_expected_request_shape_and_returns_markdown_exactl
         .expect("provider summary should succeed");
 
     assert_eq!(summary, markdown);
+}
+
+#[tokio::test]
+async fn summarize_directory_index_sends_navigation_prompt_child_bundle_and_returns_markdown() {
+    let server = MockServer::start().await;
+    let markdown = "# src navigation\nInspect lib.rs first.\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header(
+            "authorization",
+            format!("Bearer {FAKE_API_KEY}").as_str(),
+        ))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(json!({ "model": MODEL })))
+        .and(body_string_contains("navigation guide"))
+        .and(body_string_contains("what to inspect first"))
+        .and(body_string_contains("do not invent behavior"))
+        .and(body_string_contains(
+            "Generate a directory navigation guide.",
+        ))
+        .and(body_string_contains("Directory path: src"))
+        .and(body_string_contains("Child: src/lib.rs"))
+        .and(body_string_contains("Library entry point."))
+        .and(body_string_contains("Child: src/nested"))
+        .and(body_string_contains("# nested navigation"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": markdown
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let request = DirectoryIndexRequest::new(
+        "src",
+        [
+            ("src/lib.rs", "## Purpose\nLibrary entry point."),
+            ("src/nested", "# nested navigation"),
+        ],
+    );
+
+    let summary = summarizer
+        .summarize_directory_index(&request)
+        .await
+        .expect("directory index summary should succeed");
+
+    assert_eq!(summary, markdown);
+}
+
+#[tokio::test]
+async fn summarize_directory_index_accepts_empty_child_bundle_when_called_directly() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(
+            "Directory has no direct child summaries or indexes.",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "# empty navigation\n"
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let summary = summarizer
+        .summarize_directory_index(&DirectoryIndexRequest::new(
+            "empty",
+            Vec::<(&str, &str)>::new(),
+        ))
+        .await
+        .expect("direct empty bundle request should still be well-formed");
+
+    assert_eq!(summary, "# empty navigation\n");
+}
+
+#[tokio::test]
+async fn directory_provider_errors_use_directory_operation_and_redact_secret() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string(format!("upstream exploded for token {FAKE_API_KEY}")),
+        )
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let error = summarizer
+        .summarize_directory_index(&DirectoryIndexRequest::new(
+            "src",
+            [("src/lib.rs", "## Purpose")],
+        ))
+        .await
+        .expect_err("directory provider failure should be surfaced");
+
+    match &error {
+        KuusiError::ProviderStatus {
+            operation,
+            status,
+            body,
+            ..
+        } => {
+            assert_eq!(*operation, "generate directory index");
+            assert_eq!(*status, 503);
+            assert!(body.contains(REDACTED_SECRET));
+            assert!(!body.contains(FAKE_API_KEY));
+        }
+        other => panic!("expected ProviderStatus, got {other:?}"),
+    }
+    assert_display_redacts_secret(&error);
+}
+
+#[tokio::test]
+async fn directory_missing_content_uses_directory_operation_label() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "choices": [] })))
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let error = summarizer
+        .summarize_directory_index(&DirectoryIndexRequest::new(
+            "src",
+            [("src/lib.rs", "## Purpose")],
+        ))
+        .await
+        .expect_err("missing directory content should fail");
+
+    match &error {
+        KuusiError::ProviderMissingContent {
+            operation, reason, ..
+        } => {
+            assert_eq!(*operation, "generate directory index");
+            assert_eq!(*reason, "response choices array is empty");
+        }
+        other => panic!("expected ProviderMissingContent, got {other:?}"),
+    }
+}
+
+#[test]
+fn directory_index_request_sorts_children_by_path_for_deterministic_bundles() {
+    let request = DirectoryIndexRequest::new(
+        "src",
+        [
+            ("src/zeta.rs", "z"),
+            ("src/alpha.rs", "a"),
+            ("src/nested", "n"),
+        ],
+    );
+
+    let paths = request
+        .children
+        .iter()
+        .map(|child| child.path.as_path())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        paths,
+        vec![
+            Path::new("src/alpha.rs"),
+            Path::new("src/nested"),
+            Path::new("src/zeta.rs")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn directory_invalid_json_response_uses_directory_operation_and_redacts_secret() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(format!("not JSON and contains {FAKE_API_KEY}")),
+        )
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let error = summarizer
+        .summarize_directory_index(&DirectoryIndexRequest::new(
+            "src",
+            [("src/lib.rs", "## Purpose")],
+        ))
+        .await
+        .expect_err("invalid JSON should fail for directory indexes");
+
+    match &error {
+        KuusiError::ProviderInvalidResponse {
+            operation,
+            body,
+            reason,
+            ..
+        } => {
+            assert_eq!(*operation, "generate directory index");
+            assert!(
+                reason.contains("expected") || reason.contains("EOF"),
+                "serde reason should be actionable: {reason}"
+            );
+            assert!(body.contains(REDACTED_SECRET));
+            assert!(!body.contains(FAKE_API_KEY));
+        }
+        other => panic!("expected ProviderInvalidResponse, got {other:?}"),
+    }
+    assert_display_redacts_secret(&error);
+}
+
+#[tokio::test]
+async fn directory_transport_error_uses_directory_operation_and_redacts_secret() {
+    let summarizer =
+        OpenAiCompatibleSummarizer::new(provider_config("http://127.0.0.1:9/v1".to_owned()));
+
+    let error = summarizer
+        .summarize_directory_index(&DirectoryIndexRequest::new(
+            "src",
+            [("src/lib.rs", "## Purpose")],
+        ))
+        .await
+        .expect_err("unreachable provider should fail through transport diagnostics");
+
+    match &error {
+        KuusiError::ProviderTransport {
+            operation, message, ..
+        } => {
+            assert_eq!(*operation, "generate directory index");
+            assert!(!message.contains(FAKE_API_KEY));
+        }
+        other => panic!("expected ProviderTransport, got {other:?}"),
+    }
+    assert!(!error.to_string().contains(FAKE_API_KEY));
 }
 
 #[tokio::test]

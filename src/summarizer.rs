@@ -8,9 +8,11 @@ use url::Url;
 use crate::{config::ProviderConfig, diagnostics::redacted_provider_snippet, KuusiError, Result};
 
 const CHAT_COMPLETIONS_PATH_SEGMENT: &str = "chat/completions";
-const SUMMARIZE_OPERATION: &str = "summarize source file";
+const SOURCE_FILE_SUMMARY_OPERATION: &str = "summarize source file";
+const DIRECTORY_INDEX_OPERATION: &str = "generate directory index";
 
 pub const DEFAULT_FILE_SUMMARY_PROMPT: &str = "Return markdown only. Summarize the source file for a generated local project context header. Include these sections exactly: ## Purpose, ## Inputs, ## Outputs, and ## State mutations. Be concise, factual, and do not invent behavior that is not visible in the source.";
+pub const DEFAULT_DIRECTORY_INDEX_PROMPT: &str = "Return markdown only. Create a directory navigation guide from the provided direct child summaries and child directory indexes. Focus on what this directory contains, what to inspect first for common questions, which child paths answer those questions, and how the pieces relate. Reference child paths exactly as provided, stay concise and factual, and do not invent behavior that is not visible in the child markdown.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSummaryRequest {
@@ -31,6 +33,42 @@ impl FileSummaryRequest {
             prompt_context: prompt_context.into(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryIndexRequest {
+    pub path: PathBuf,
+    pub children: Vec<DirectoryChildInput>,
+}
+
+impl DirectoryIndexRequest {
+    pub fn new<P, I, C, M>(path: P, children: I) -> Self
+    where
+        P: Into<PathBuf>,
+        I: IntoIterator<Item = (C, M)>,
+        C: Into<PathBuf>,
+        M: Into<String>,
+    {
+        let mut children = children
+            .into_iter()
+            .map(|(path, markdown)| DirectoryChildInput {
+                path: path.into(),
+                markdown: markdown.into(),
+            })
+            .collect::<Vec<_>>();
+        children.sort_by(|left, right| left.path.cmp(&right.path));
+
+        Self {
+            path: path.into(),
+            children,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryChildInput {
+    pub path: PathBuf,
+    pub markdown: String,
 }
 
 pub struct OpenAiCompatibleSummarizer {
@@ -63,6 +101,32 @@ impl OpenAiCompatibleSummarizer {
     }
 
     pub async fn summarize_file(&self, request: &FileSummaryRequest) -> Result<String> {
+        self.send_chat_completion(
+            SOURCE_FILE_SUMMARY_OPERATION,
+            DEFAULT_FILE_SUMMARY_PROMPT,
+            build_file_user_message(request),
+        )
+        .await
+    }
+
+    pub async fn summarize_directory_index(
+        &self,
+        request: &DirectoryIndexRequest,
+    ) -> Result<String> {
+        self.send_chat_completion(
+            DIRECTORY_INDEX_OPERATION,
+            DEFAULT_DIRECTORY_INDEX_PROMPT,
+            build_directory_user_message(request),
+        )
+        .await
+    }
+
+    async fn send_chat_completion(
+        &self,
+        operation: &'static str,
+        system_prompt: &'static str,
+        user_message: String,
+    ) -> Result<String> {
         let endpoint = chat_completions_url(&self.provider.base_url);
         let endpoint_display = endpoint.as_str().to_owned();
         let body = ChatCompletionsRequest {
@@ -70,11 +134,11 @@ impl OpenAiCompatibleSummarizer {
             messages: vec![
                 ChatMessage {
                     role: "system",
-                    content: DEFAULT_FILE_SUMMARY_PROMPT.to_owned(),
+                    content: system_prompt.to_owned(),
                 },
                 ChatMessage {
                     role: "user",
-                    content: build_user_message(request),
+                    content: user_message,
                 },
             ],
         };
@@ -87,18 +151,17 @@ impl OpenAiCompatibleSummarizer {
             .json(&body)
             .send()
             .await
-            .map_err(|source| {
-                self.transport_error(&endpoint_display, "send provider request", source)
-            })?;
+            .map_err(|source| self.transport_error(&endpoint_display, operation, source))?;
 
         let status = response.status();
-        let response_body = response.text().await.map_err(|source| {
-            self.transport_error(&endpoint_display, "read provider response body", source)
-        })?;
+        let response_body = response
+            .text()
+            .await
+            .map_err(|source| self.transport_error(&endpoint_display, operation, source))?;
 
         if !status.is_success() {
             return Err(KuusiError::ProviderStatus {
-                operation: SUMMARIZE_OPERATION,
+                operation,
                 endpoint: endpoint_display,
                 status: status.as_u16(),
                 body: redacted_provider_snippet(&response_body, &[self.provider.api_key.as_str()]),
@@ -108,7 +171,7 @@ impl OpenAiCompatibleSummarizer {
         let response =
             serde_json::from_str::<ChatCompletionsResponse>(&response_body).map_err(|source| {
                 KuusiError::ProviderInvalidResponse {
-                    operation: SUMMARIZE_OPERATION,
+                    operation,
                     endpoint: endpoint_display.clone(),
                     reason: source.to_string(),
                     body: redacted_provider_snippet(
@@ -118,7 +181,7 @@ impl OpenAiCompatibleSummarizer {
                 }
             })?;
 
-        extract_assistant_content(response, endpoint_display)
+        extract_assistant_content(response, endpoint_display, operation)
     }
 
     fn transport_error(
@@ -153,7 +216,7 @@ pub fn chat_completions_url(base_url: &Url) -> Url {
     endpoint
 }
 
-fn build_user_message(request: &FileSummaryRequest) -> String {
+fn build_file_user_message(request: &FileSummaryRequest) -> String {
     format!(
         "Summarize this source file.\n\nPath: {}\n\nPrompt context:\n{}\n\nSource content:\n{}",
         request.path.display(),
@@ -162,34 +225,58 @@ fn build_user_message(request: &FileSummaryRequest) -> String {
     )
 }
 
+fn build_directory_user_message(request: &DirectoryIndexRequest) -> String {
+    let mut message = format!(
+        "Generate a directory navigation guide.\n\nDirectory path: {}\n\nDirect child summaries and indexes:\n",
+        request.path.display()
+    );
+
+    if request.children.is_empty() {
+        message.push_str("Directory has no direct child summaries or indexes.\n");
+        return message;
+    }
+
+    for child in &request.children {
+        message.push_str("\n---\n");
+        message.push_str(&format!("Child: {}\n\n", child.path.display()));
+        message.push_str(&child.markdown);
+        if !child.markdown.ends_with('\n') {
+            message.push('\n');
+        }
+    }
+
+    message
+}
+
 fn extract_assistant_content(
     response: ChatCompletionsResponse,
     endpoint: String,
+    operation: &'static str,
 ) -> Result<String> {
     let Some(first_choice) = response.choices.into_iter().next() else {
         return Err(KuusiError::ProviderMissingContent {
-            operation: SUMMARIZE_OPERATION,
+            operation,
             endpoint,
             reason: "response choices array is empty",
         });
     };
     let Some(message) = first_choice.message else {
         return Err(KuusiError::ProviderMissingContent {
-            operation: SUMMARIZE_OPERATION,
+            operation,
             endpoint,
             reason: "first choice has no message",
         });
     };
     let Some(content) = message.content else {
         return Err(KuusiError::ProviderMissingContent {
-            operation: SUMMARIZE_OPERATION,
+            operation,
             endpoint,
             reason: "first choice message content is missing or null",
         });
     };
     if content.trim().is_empty() {
         return Err(KuusiError::ProviderMissingContent {
-            operation: SUMMARIZE_OPERATION,
+            operation,
             endpoint,
             reason: "first choice message content is empty",
         });
