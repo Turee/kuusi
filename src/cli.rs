@@ -65,6 +65,7 @@ pub struct IndexStartupStatus {
     pub directory_provider_summaries_completed: usize,
     pub directory_indexes_generated: usize,
     pub directory_indexes_skipped_unchanged: usize,
+    pub failures: usize,
 }
 
 impl IndexStartupStatus {
@@ -106,6 +107,7 @@ pub fn run_index() -> Result<IndexStartupStatus> {
         directory_indexes_generated: directory_generation.directory_indexes_generated,
         directory_indexes_skipped_unchanged: directory_generation
             .directory_indexes_skipped_unchanged,
+        failures: 0,
         source_files,
     })
 }
@@ -444,7 +446,7 @@ fn file_summary_request(source_file: &SourceFile) -> Result<FileSummaryRequest> 
 
 fn format_index_status(status: &IndexStartupStatus) -> String {
     format!(
-        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}; directory indexes skipped unchanged: {}\n",
+        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory provider summaries requested: {}; directory provider summaries completed: {}; directory indexes generated: {}; directory indexes skipped unchanged: {}; failures: {}\n",
         status.config_path.display(),
         status.project_root.display(),
         status.discovered_source_count(),
@@ -455,6 +457,7 @@ fn format_index_status(status: &IndexStartupStatus) -> String {
         status.directory_provider_summaries_requested,
         status.directory_provider_summaries_completed,
         status.directory_indexes_generated,
-        status.directory_indexes_skipped_unchanged
+        status.directory_indexes_skipped_unchanged,
+        status.failures
     )
 }
