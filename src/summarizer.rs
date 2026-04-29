@@ -1,5 +1,6 @@
-use std::path::PathBuf;
+use std::{num::NonZeroUsize, path::PathBuf};
 
+use futures::{stream, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -44,6 +45,21 @@ impl OpenAiCompatibleSummarizer {
 
     pub fn with_client(provider: ProviderConfig, client: Client) -> Self {
         Self { provider, client }
+    }
+
+    pub async fn summarize_files_bounded<I>(
+        &self,
+        requests: I,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<String>>
+    where
+        I: IntoIterator<Item = FileSummaryRequest>,
+    {
+        stream::iter(requests)
+            .map(|request| async move { self.summarize_file(&request).await })
+            .buffered(limit.get())
+            .try_collect()
+            .await
     }
 
     pub async fn summarize_file(&self, request: &FileSummaryRequest) -> Result<String> {
