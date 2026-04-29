@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod diagnostics;
 pub mod discovery;
+pub mod header;
 pub mod summarizer;
 
 pub use diagnostics::{KuusiError, Result};
