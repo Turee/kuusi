@@ -1,0 +1,224 @@
+use std::{num::NonZeroUsize, path::Path};
+
+use kuusi::{
+    config::ProviderConfig,
+    diagnostics::REDACTED_SECRET,
+    summarizer::{chat_completions_url, FileSummaryRequest, OpenAiCompatibleSummarizer},
+    KuusiError,
+};
+use serde_json::json;
+use url::Url;
+use wiremock::{
+    matchers::{body_partial_json, body_string_contains, header, method, path},
+    Mock, MockServer, ResponseTemplate,
+};
+
+const FAKE_API_KEY: &str = "sk-test-secret-do-not-print";
+const MODEL: &str = "test-model";
+
+#[test]
+fn chat_completions_url_preserves_v1_with_and_without_trailing_slash() {
+    let without_trailing = Url::parse("http://provider.example/v1").expect("valid URL");
+    let with_trailing = Url::parse("http://provider.example/v1/").expect("valid URL");
+
+    assert_eq!(
+        chat_completions_url(&without_trailing).as_str(),
+        "http://provider.example/v1/chat/completions"
+    );
+    assert_eq!(
+        chat_completions_url(&with_trailing).as_str(),
+        "http://provider.example/v1/chat/completions"
+    );
+}
+
+#[tokio::test]
+async fn summarize_file_sends_expected_request_shape_and_returns_markdown_exactly() {
+    let server = MockServer::start().await;
+    let markdown = "## Purpose\nReads input.\n\n## Inputs\nA file.\n\n## Outputs\nMarkdown.\n\n## State mutations\nNone.\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header(
+            "authorization",
+            format!("Bearer {FAKE_API_KEY}").as_str(),
+        ))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(json!({ "model": MODEL })))
+        .and(body_string_contains("system"))
+        .and(body_string_contains("## Purpose"))
+        .and(body_string_contains("## Inputs"))
+        .and(body_string_contains("## Outputs"))
+        .and(body_string_contains("## State mutations"))
+        .and(body_string_contains("src/main.rs"))
+        .and(body_string_contains("caller supplied context"))
+        .and(body_string_contains("fn main() {}"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": markdown
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let request = FileSummaryRequest::new(
+        Path::new("src/main.rs"),
+        "fn main() {}",
+        "caller supplied context",
+    );
+
+    let summary = summarizer
+        .summarize_file(&request)
+        .await
+        .expect("provider summary should succeed");
+
+    assert_eq!(summary, markdown);
+}
+
+#[tokio::test]
+async fn summarize_file_accepts_base_url_with_trailing_slash() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "## Purpose\nOk\n"
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1/");
+    let request = FileSummaryRequest::new("src/lib.rs", "pub fn ok() {}", "context");
+
+    let summary = summarizer
+        .summarize_file(&request)
+        .await
+        .expect("trailing slash provider URL should be joined correctly");
+
+    assert_eq!(summary, "## Purpose\nOk\n");
+}
+
+#[tokio::test]
+async fn non_success_provider_status_redacts_response_body_secret() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(format!(
+            "upstream rejected Authorization: Bearer {FAKE_API_KEY}"
+        )))
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let error = summarizer
+        .summarize_file(&FileSummaryRequest::new("src/lib.rs", "content", "context"))
+        .await
+        .expect_err("non-2xx status should fail");
+
+    match &error {
+        KuusiError::ProviderStatus { status, body, .. } => {
+            assert_eq!(*status, 401);
+            assert!(body.contains(REDACTED_SECRET));
+            assert!(!body.contains(FAKE_API_KEY));
+        }
+        other => panic!("expected ProviderStatus, got {other:?}"),
+    }
+    assert_display_redacts_secret(&error);
+}
+
+#[tokio::test]
+async fn invalid_json_response_becomes_explicit_provider_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not valid JSON"))
+        .mount(&server)
+        .await;
+
+    let summarizer = summarizer_for(&server, "/v1");
+    let error = summarizer
+        .summarize_file(&FileSummaryRequest::new("src/lib.rs", "content", "context"))
+        .await
+        .expect_err("invalid JSON should fail");
+
+    match &error {
+        KuusiError::ProviderInvalidResponse { reason, body, .. } => {
+            assert!(
+                reason.contains("expected") || reason.contains("EOF"),
+                "serde reason should be actionable: {reason}"
+            );
+            assert_eq!(body, "not valid JSON");
+        }
+        other => panic!("expected ProviderInvalidResponse, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn missing_null_and_empty_assistant_content_are_rejected() {
+    for (body, expected_reason) in [
+        (json!({ "choices": [] }), "response choices array is empty"),
+        (
+            json!({ "choices": [{ "message": { "content": null } }] }),
+            "first choice message content is missing or null",
+        ),
+        (
+            json!({ "choices": [{ "message": { "content": "   \n\t" } }] }),
+            "first choice message content is empty",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let summarizer = summarizer_for(&server, "/v1");
+        let error = summarizer
+            .summarize_file(&FileSummaryRequest::new("src/lib.rs", "content", "context"))
+            .await
+            .expect_err("missing or empty content should fail");
+
+        match &error {
+            KuusiError::ProviderMissingContent { reason, .. } => {
+                assert_eq!(*reason, expected_reason);
+            }
+            other => panic!("expected ProviderMissingContent, got {other:?}"),
+        }
+    }
+}
+
+fn summarizer_for(server: &MockServer, suffix: &str) -> OpenAiCompatibleSummarizer {
+    OpenAiCompatibleSummarizer::new(provider_config(format!("{}{suffix}", server.uri())))
+}
+
+fn provider_config(base_url: String) -> ProviderConfig {
+    ProviderConfig {
+        base_url: Url::parse(&base_url).expect("mock provider URL should parse"),
+        api_key: FAKE_API_KEY.to_owned(),
+        model: MODEL.to_owned(),
+        parallelism: NonZeroUsize::new(4).expect("parallelism should be non-zero"),
+    }
+}
+
+fn assert_display_redacts_secret(error: &KuusiError) {
+    let display = error.to_string();
+    assert!(
+        display.contains(REDACTED_SECRET),
+        "display should include redacted marker: {display}"
+    );
+    assert!(
+        !display.contains(FAKE_API_KEY),
+        "display must not include fake API key: {display}"
+    );
+}

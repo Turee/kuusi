@@ -91,6 +91,46 @@ pub enum KuusiError {
         #[source]
         source: ignore::Error,
     },
+    #[error("provider transport failure during {operation} at {endpoint}: {message}")]
+    ProviderTransport {
+        operation: &'static str,
+        endpoint: String,
+        message: String,
+    },
+    #[error(
+        "provider returned non-success status {status} during {operation} at {endpoint}: {body}"
+    )]
+    ProviderStatus {
+        operation: &'static str,
+        endpoint: String,
+        status: u16,
+        body: String,
+    },
+    #[error("provider returned invalid response during {operation} at {endpoint}: {reason}; body: {body}")]
+    ProviderInvalidResponse {
+        operation: &'static str,
+        endpoint: String,
+        reason: String,
+        body: String,
+    },
+    #[error("provider response was missing assistant content during {operation} at {endpoint}: {reason}")]
+    ProviderMissingContent {
+        operation: &'static str,
+        endpoint: String,
+        reason: &'static str,
+    },
+}
+
+pub fn redacted_provider_snippet(message: &str, secrets: &[&str]) -> String {
+    const MAX_SNIPPET_CHARS: usize = 512;
+
+    let redacted = redact_message(message, secrets.iter().copied());
+    let mut snippet = redacted.chars().take(MAX_SNIPPET_CHARS).collect::<String>();
+    if redacted.chars().count() > MAX_SNIPPET_CHARS {
+        snippet.push_str("…");
+    }
+
+    snippet
 }
 
 pub type Result<T> = std::result::Result<T, KuusiError>;
