@@ -104,6 +104,20 @@ pub enum KuusiError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to {operation} at {path}: {source}")]
+    GeneratedHeaderRead {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to {operation} at {path}: {source}")]
+    GeneratedHeaderWrite {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("provider transport failure during {operation} at {endpoint}: {message}")]
     ProviderTransport {
         operation: &'static str,

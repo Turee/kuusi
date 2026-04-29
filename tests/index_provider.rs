@@ -69,8 +69,12 @@ async fn index_requests_one_provider_summary_per_recognized_non_generated_source
         "stdout should report completed provider count: {stdout}"
     );
     assert!(
-        stdout.contains("leaf-header and directory-index phases not run in S03"),
-        "stdout should say generation phases are intentionally absent: {stdout}"
+        stdout.contains("leaf headers generated: 3"),
+        "stdout should report generated leaf headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 0"),
+        "stdout should report unchanged leaf-header skips: {stdout}"
     );
     for forbidden in [
         FAKE_SECRET,
@@ -112,7 +116,15 @@ async fn index_requests_one_provider_summary_per_recognized_non_generated_source
             .expect("provider request body should be JSON");
         assert_eq!(body["model"], MODEL);
     }
-    assert_no_new_header_files(project.path(), &["index.h.md", "src/main.rs.h.md"]);
+    assert_header_files(
+        project.path(),
+        &[
+            "index.h.md",
+            "README.md.h.md",
+            "notes.txt.h.md",
+            "src/main.rs.h.md",
+        ],
+    );
 }
 
 #[tokio::test]
@@ -145,6 +157,14 @@ async fn index_with_zero_sources_reports_zero_and_does_not_call_provider() {
     assert!(
         stdout.contains("provider summaries completed: 0"),
         "stdout should report zero completed summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 0"),
+        "stdout should report zero generated headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 0"),
+        "stdout should report zero skipped headers: {stdout}"
     );
     assert!(
         provider_requests(&server).await.is_empty(),
@@ -213,7 +233,7 @@ async fn index_provider_failure_redacts_secret_and_does_not_claim_completion_or_
 }
 
 #[tokio::test]
-async fn index_success_does_not_create_leaf_headers_or_directory_indexes() {
+async fn index_success_creates_leaf_headers_without_directory_indexes() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -243,7 +263,7 @@ async fn index_success_does_not_create_leaf_headers_or_directory_indexes() {
         .success()
         .stderr(predicate::str::is_empty());
 
-    assert_no_header_files(project.path());
+    assert_header_files(project.path(), &["docs/guide.md.h.md", "src/lib.rs.h.md"]);
 }
 
 async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {
@@ -308,8 +328,8 @@ fn assert_body_omits(bodies: &[String], forbidden: &str) {
     );
 }
 
-fn assert_no_new_header_files(project: &Path, existing_relative_paths: &[&str]) {
-    let existing = existing_relative_paths
+fn assert_header_files(project: &Path, expected_relative_paths: &[&str]) {
+    let expected = expected_relative_paths
         .iter()
         .map(|path| project.join(path).display().to_string())
         .collect::<std::collections::BTreeSet<_>>();
@@ -318,8 +338,8 @@ fn assert_no_new_header_files(project: &Path, existing_relative_paths: &[&str]) 
         .collect::<std::collections::BTreeSet<_>>();
 
     assert_eq!(
-        discovered, existing,
-        "index should not create any new header files"
+        discovered, expected,
+        "project should contain exactly the expected header files"
     );
 }
 

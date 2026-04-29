@@ -5,7 +5,12 @@ use tokio::runtime::Builder;
 
 use crate::{
     config::{default_config_path, load_config_from_path, ProviderConfig},
+    diagnostics::Redactor,
     discovery::{discover_sources, SourceFile},
+    header::{
+        current_file_header_metadata, is_current_file_header, leaf_header_path, render_file_header,
+        FileHeaderMetadata,
+    },
     summarizer::{FileSummaryRequest, OpenAiCompatibleSummarizer, DEFAULT_FILE_SUMMARY_PROMPT},
     KuusiError, Result,
 };
@@ -43,6 +48,8 @@ pub struct IndexStartupStatus {
     pub source_files: Vec<SourceFile>,
     pub provider_summaries_requested: usize,
     pub provider_summaries_completed: usize,
+    pub leaf_headers_generated: usize,
+    pub leaf_headers_skipped_unchanged: usize,
 }
 
 impl IndexStartupStatus {
@@ -68,29 +75,127 @@ pub fn run_index() -> Result<IndexStartupStatus> {
     let project_root =
         std::env::current_dir().map_err(|source| KuusiError::ProjectRootUnavailable { source })?;
     let source_files = discover_sources(&project_root)?;
-    let provider_summaries_completed = request_provider_summaries(config.provider, &source_files)?;
+    let generation = generate_stale_leaf_headers(&config.provider, &source_files)?;
 
     Ok(IndexStartupStatus {
         project_root,
         config_path,
-        provider_summaries_requested: source_files.len(),
-        provider_summaries_completed,
+        provider_summaries_requested: generation.provider_summaries_requested,
+        provider_summaries_completed: generation.provider_summaries_completed,
+        leaf_headers_generated: generation.leaf_headers_generated,
+        leaf_headers_skipped_unchanged: generation.leaf_headers_skipped_unchanged,
         source_files,
     })
 }
 
-fn request_provider_summaries(
-    provider: ProviderConfig,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLeafHeader {
+    source: SourceFile,
+    metadata: FileHeaderMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeafHeaderGenerationStatus {
+    provider_summaries_requested: usize,
+    provider_summaries_completed: usize,
+    leaf_headers_generated: usize,
+    leaf_headers_skipped_unchanged: usize,
+}
+
+fn generate_stale_leaf_headers(
+    provider: &ProviderConfig,
     source_files: &[SourceFile],
-) -> Result<usize> {
-    if source_files.is_empty() {
-        return Ok(0);
+) -> Result<LeafHeaderGenerationStatus> {
+    let mut pending = Vec::new();
+    let mut skipped_unchanged = 0;
+
+    for source in source_files {
+        if existing_leaf_header_is_current(source, provider)? {
+            skipped_unchanged += 1;
+            continue;
+        }
+
+        pending.push(PendingLeafHeader {
+            source: source.clone(),
+            metadata: current_file_header_metadata(source, provider, DEFAULT_FILE_SUMMARY_PROMPT),
+        });
     }
 
-    let requests = source_files
+    if pending.is_empty() {
+        return Ok(LeafHeaderGenerationStatus {
+            provider_summaries_requested: 0,
+            provider_summaries_completed: 0,
+            leaf_headers_generated: 0,
+            leaf_headers_skipped_unchanged: skipped_unchanged,
+        });
+    }
+
+    let requests = pending
         .iter()
-        .map(file_summary_request)
+        .map(|pending| file_summary_request(&pending.source))
         .collect::<Result<Vec<_>>>()?;
+    let provider_summaries_requested = requests.len();
+    let summaries = request_provider_summaries(provider.clone(), requests)?;
+    let provider_summaries_completed = summaries.len();
+    let redactor = Redactor::new([provider.api_key.as_str()]);
+    let rendered_headers = pending
+        .iter()
+        .zip(summaries.iter())
+        .map(|(pending, summary)| {
+            let redacted_summary = redactor.redact(summary);
+            (
+                leaf_header_path(&pending.source.absolute_path),
+                render_file_header(&pending.metadata, &redacted_summary),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for (path, contents) in &rendered_headers {
+        fs::write(path, contents).map_err(|source| KuusiError::GeneratedHeaderWrite {
+            operation: "write generated leaf header",
+            path: path.clone(),
+            source,
+        })?;
+    }
+
+    Ok(LeafHeaderGenerationStatus {
+        provider_summaries_requested,
+        provider_summaries_completed,
+        leaf_headers_generated: rendered_headers.len(),
+        leaf_headers_skipped_unchanged: skipped_unchanged,
+    })
+}
+
+fn existing_leaf_header_is_current(source: &SourceFile, provider: &ProviderConfig) -> Result<bool> {
+    let header_path = leaf_header_path(&source.absolute_path);
+    let markdown = match fs::read_to_string(&header_path) {
+        Ok(markdown) => markdown,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(KuusiError::GeneratedHeaderRead {
+                operation: "read existing leaf header for freshness check",
+                path: header_path,
+                source,
+            });
+        }
+    };
+
+    Ok(is_current_file_header(
+        &markdown,
+        source,
+        provider,
+        DEFAULT_FILE_SUMMARY_PROMPT,
+    ))
+}
+
+fn request_provider_summaries(
+    provider: ProviderConfig,
+    requests: Vec<FileSummaryRequest>,
+) -> Result<Vec<String>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let parallelism = provider.parallelism;
     let runtime = Builder::new_multi_thread()
         .enable_all()
@@ -100,13 +205,12 @@ fn request_provider_summaries(
             source,
         })?;
     let summarizer = OpenAiCompatibleSummarizer::new(provider);
-    let summaries = runtime.block_on(async move {
+
+    runtime.block_on(async move {
         summarizer
             .summarize_files_bounded(requests, parallelism)
             .await
-    })?;
-
-    Ok(summaries.len())
+    })
 }
 
 fn file_summary_request(source_file: &SourceFile) -> Result<FileSummaryRequest> {
@@ -127,11 +231,13 @@ fn file_summary_request(source_file: &SourceFile) -> Result<FileSummaryRequest> 
 
 fn format_index_status(status: &IndexStartupStatus) -> String {
     format!(
-        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf-header and directory-index phases not run in S03\n",
+        "kuusi index complete: configuration loaded from {}; project root is {}; source discovery completed; {} recognized source/text files discovered; provider summaries requested: {}; provider summaries completed: {}; leaf headers generated: {}; leaf headers skipped unchanged: {}; directory-index phase not run in S04\n",
         status.config_path.display(),
         status.project_root.display(),
         status.discovered_source_count(),
         status.provider_summaries_requested,
-        status.provider_summaries_completed
+        status.provider_summaries_completed,
+        status.leaf_headers_generated,
+        status.leaf_headers_skipped_unchanged
     )
 }

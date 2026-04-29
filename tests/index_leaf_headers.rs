@@ -1,0 +1,456 @@
+use assert_cmd::Command;
+use kuusi::{
+    config::ProviderConfig,
+    discovery::{SourceFile, SourceFileType},
+    header::{current_file_header_metadata, parse_file_header, render_file_header},
+    summarizer::DEFAULT_FILE_SUMMARY_PROMPT,
+};
+use predicates::prelude::*;
+use std::{fs, num::NonZeroUsize, path::Path};
+use tempfile::tempdir;
+use url::Url;
+use wiremock::{
+    matchers::{method, path},
+    Mock, MockServer, ResponseTemplate,
+};
+
+const FAKE_SECRET: &str = "sk-test-secret-do-not-print";
+const MODEL: &str = "test-model";
+const SUMMARY_BODY: &str = "## Purpose\nMock summary.\n\n## Inputs\nThe source file.\n\n## Outputs\nA concise markdown header.\n\n## State mutations\nNone.\n";
+
+fn kuusi() -> Command {
+    Command::cargo_bin("kuusi").expect("kuusi binary should build")
+}
+
+#[tokio::test]
+async fn first_run_generates_leaf_header_with_front_matter_and_body_sections() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 1, SUMMARY_BODY).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    let source = "pub fn answer() -> u8 { 42 }\n";
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(project.path(), "src/lib.rs", source);
+
+    let stdout = run_index_success(home.path(), project.path());
+
+    assert!(
+        stdout.contains("1 recognized source/text files discovered"),
+        "stdout should report discovered source count: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 1"),
+        "stdout should report requested stale summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 1"),
+        "stdout should report completed stale summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 1"),
+        "stdout should report generated leaf headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 0"),
+        "stdout should report unchanged skips: {stdout}"
+    );
+    assert_safe_stdout(&stdout, &[FAKE_SECRET, source, SUMMARY_BODY, "src/lib.rs"]);
+
+    let rendered = read_project_file(project.path(), "src/lib.rs.h.md");
+    let parsed = parse_file_header(&rendered).expect("generated leaf header should parse");
+    assert_eq!(parsed.metadata.kind, "file");
+    assert_eq!(parsed.metadata.source_path, "src/lib.rs");
+    assert_eq!(
+        parsed.metadata.source_hash,
+        blake3::hash(source.as_bytes()).to_string()
+    );
+    assert_eq!(parsed.metadata.model, MODEL);
+    assert!(!parsed.metadata.prompt_hash.trim().is_empty());
+    assert!(!parsed.metadata.provider_identity_hash.trim().is_empty());
+    assert!(!parsed.metadata.generated_at.trim().is_empty());
+    for section in [
+        "## Purpose",
+        "## Inputs",
+        "## Outputs",
+        "## State mutations",
+    ] {
+        assert!(
+            parsed.body.contains(section),
+            "generated body should include required section {section}: {}",
+            parsed.body
+        );
+    }
+    let front_matter = front_matter(&rendered);
+    assert!(!front_matter.contains(FAKE_SECRET));
+    assert!(!front_matter.contains(&server.uri()));
+    assert_directory_indexes_absent(project.path());
+}
+
+#[tokio::test]
+async fn unchanged_rerun_skips_leaf_header_without_contacting_provider() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 1, SUMMARY_BODY).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(
+        project.path(),
+        "src/lib.rs",
+        "pub fn answer() -> u8 { 42 }\n",
+    );
+
+    run_index_success(home.path(), project.path());
+    let before = read_project_file(project.path(), "src/lib.rs.h.md");
+
+    let stdout = run_index_success(home.path(), project.path());
+    let after = read_project_file(project.path(), "src/lib.rs.h.md");
+
+    assert_eq!(
+        before, after,
+        "unchanged rerun should not rewrite the header"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 0"),
+        "unchanged rerun should request no summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("provider summaries completed: 0"),
+        "unchanged rerun should complete no summaries: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 0"),
+        "unchanged rerun should generate no headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 1"),
+        "unchanged rerun should report one skipped header: {stdout}"
+    );
+    assert_eq!(
+        provider_requests(&server).await.len(),
+        1,
+        "second unchanged run should not contact the provider"
+    );
+}
+
+#[tokio::test]
+async fn modifying_one_source_regenerates_only_that_leaf_header() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 3, SUMMARY_BODY).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(project.path(), "src/a.rs", "pub fn a() -> u8 { 1 }\n");
+    write_project_file(project.path(), "src/b.rs", "pub fn b() -> u8 { 2 }\n");
+
+    run_index_success(home.path(), project.path());
+    let a_before = read_project_file(project.path(), "src/a.rs.h.md");
+    let b_before = read_project_file(project.path(), "src/b.rs.h.md");
+
+    write_project_file(project.path(), "src/b.rs", "pub fn b() -> u8 { 3 }\n");
+    let stdout = run_index_success(home.path(), project.path());
+    let a_after = read_project_file(project.path(), "src/a.rs.h.md");
+    let b_after = read_project_file(project.path(), "src/b.rs.h.md");
+
+    assert_eq!(
+        a_before, a_after,
+        "unchanged source header should be preserved"
+    );
+    assert_ne!(
+        b_before, b_after,
+        "changed source header should be regenerated"
+    );
+    assert!(
+        stdout.contains("provider summaries requested: 1"),
+        "changed-file rerun should request one summary: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 1"),
+        "changed-file rerun should generate one header: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 1"),
+        "changed-file rerun should skip one unchanged header: {stdout}"
+    );
+    assert_eq!(
+        provider_requests(&server).await.len(),
+        3,
+        "first run should call twice and changed-file rerun once"
+    );
+}
+
+#[tokio::test]
+async fn provider_secret_is_redacted_from_generated_markdown_body() {
+    let server = MockServer::start().await;
+    mock_provider_success(
+        &server,
+        1,
+        &format!(
+            "## Purpose\nProvider mentioned {FAKE_SECRET}.\n\n## Inputs\nNone.\n\n## Outputs\nNone.\n\n## State mutations\nNone.\n"
+        ),
+    )
+    .await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(
+        project.path(),
+        "src/lib.rs",
+        "pub fn answer() -> u8 { 42 }\n",
+    );
+
+    let stdout = run_index_success(home.path(), project.path());
+    let rendered = read_project_file(project.path(), "src/lib.rs.h.md");
+
+    assert!(!stdout.contains(FAKE_SECRET));
+    assert!(
+        rendered.contains("[REDACTED]"),
+        "generated markdown should contain redaction marker: {rendered}"
+    );
+    assert!(
+        !rendered.contains(FAKE_SECRET),
+        "generated markdown must not leak provider API key: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_existing_leaf_header_is_stale_and_replaced_after_provider_success() {
+    let server = MockServer::start().await;
+    mock_provider_success(&server, 1, SUMMARY_BODY).await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    write_project_file(
+        project.path(),
+        "src/lib.rs",
+        "pub fn answer() -> u8 { 42 }\n",
+    );
+    write_project_file(
+        project.path(),
+        "src/lib.rs.h.md",
+        "---\n: not yaml\n---\nold body\n",
+    );
+
+    let stdout = run_index_success(home.path(), project.path());
+    let rendered = read_project_file(project.path(), "src/lib.rs.h.md");
+
+    assert!(
+        stdout.contains("provider summaries requested: 1"),
+        "malformed header should be treated as stale: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers generated: 1"),
+        "malformed header should be replaced: {stdout}"
+    );
+    let parsed = parse_file_header(&rendered).expect("replacement header should parse");
+    assert_eq!(parsed.metadata.source_path, "src/lib.rs");
+    assert!(parsed.body.contains("Mock summary"));
+}
+
+#[tokio::test]
+async fn provider_failure_preserves_current_headers_and_writes_no_new_headers() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(format!("provider failed for bearer {FAKE_SECRET}")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempdir().expect("temp HOME should be created");
+    let project = tempdir().expect("temp project should be created");
+    write_default_config(home.path(), &provider_config(&server, None));
+    let lib_source = "pub fn answer() -> u8 { 42 }\n";
+    write_project_file(project.path(), "src/lib.rs", lib_source);
+    write_project_file(project.path(), "README.md", "# Project\n");
+    let current_header = current_header_for(project.path(), &server, "src/lib.rs", lib_source);
+    write_project_file(project.path(), "src/lib.rs.h.md", &current_header);
+
+    let output = kuusi()
+        .arg("index")
+        .env("HOME", home.path())
+        .current_dir(project.path())
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
+
+    assert!(
+        stdout.is_empty(),
+        "stdout should be empty on failure: {stdout}"
+    );
+    assert!(
+        stderr.contains("provider returned non-success status 500"),
+        "stderr should report provider status failure: {stderr}"
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "stderr should redact provider failure body: {stderr}"
+    );
+    assert!(
+        !stderr.contains(FAKE_SECRET),
+        "stderr must not leak API key: {stderr}"
+    );
+    assert_eq!(
+        read_project_file(project.path(), "src/lib.rs.h.md"),
+        current_header,
+        "current header should remain unchanged when provider batch fails"
+    );
+    assert!(
+        !project.path().join("README.md.h.md").exists(),
+        "missing stale header should not be written when provider batch fails"
+    );
+}
+
+async fn mock_provider_success(server: &MockServer, expected_calls: u64, body: &str) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": body
+                    }
+                }
+            ]
+        })))
+        .expect(expected_calls)
+        .mount(server)
+        .await;
+}
+
+async fn provider_requests(server: &MockServer) -> Vec<wiremock::Request> {
+    server
+        .received_requests()
+        .await
+        .expect("mock server should record provider requests")
+        .into_iter()
+        .filter(|request| request.url.path() == "/v1/chat/completions")
+        .collect()
+}
+
+fn run_index_success(home: &Path, project: &Path) -> String {
+    let output = kuusi()
+        .arg("index")
+        .env("HOME", home)
+        .current_dir(project)
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty())
+        .get_output()
+        .stdout
+        .clone();
+
+    String::from_utf8(output).expect("stdout should be UTF-8")
+}
+
+fn write_default_config(home: &Path, contents: &str) {
+    let path = default_config_path(home);
+    fs::create_dir_all(path.parent().expect("config path should have parent"))
+        .expect("config directory should be created");
+    fs::write(path, contents).expect("config fixture should be written");
+}
+
+fn write_project_file(project: &Path, relative_path: &str, contents: &str) {
+    let path = project.join(relative_path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("project fixture parent should be created");
+    }
+    fs::write(path, contents).expect("project fixture should be written");
+}
+
+fn read_project_file(project: &Path, relative_path: &str) -> String {
+    fs::read_to_string(project.join(relative_path)).expect("project fixture should be readable")
+}
+
+fn provider_config(server: &MockServer, parallelism: Option<usize>) -> String {
+    let parallelism = parallelism
+        .map(|value| format!(",\n        \"parallelism\": {value}"))
+        .unwrap_or_default();
+    format!(
+        r#"
+        {{
+          "provider": {{
+            "base_url": "{}/v1",
+            "api_key": "{FAKE_SECRET}",
+            "model": "{MODEL}"{}
+          }}
+        }}
+        "#,
+        server.uri(),
+        parallelism
+    )
+}
+
+fn default_config_path(home: &Path) -> std::path::PathBuf {
+    home.join(".config/kuusi/config.json")
+}
+
+fn assert_safe_stdout(stdout: &str, forbidden: &[&str]) {
+    for value in forbidden {
+        assert!(
+            !stdout.contains(value),
+            "stdout must stay aggregate-only and safe; leaked `{value}` in {stdout}"
+        );
+    }
+}
+
+fn assert_directory_indexes_absent(project: &Path) {
+    let mut stack = vec![project.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("project directory should be readable") {
+            let entry = entry.expect("project directory entry should be readable");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            assert_ne!(
+                path.file_name().and_then(|file_name| file_name.to_str()),
+                Some("index.h.md"),
+                "index should not create directory index headers"
+            );
+        }
+    }
+}
+
+fn current_header_for(
+    project: &Path,
+    server: &MockServer,
+    relative_path: &str,
+    contents: &str,
+) -> String {
+    let source = SourceFile {
+        absolute_path: project.join(relative_path),
+        relative_path: relative_path.into(),
+        file_type: if relative_path.ends_with(".md") {
+            SourceFileType::Text
+        } else {
+            SourceFileType::Source
+        },
+        byte_len: contents.len() as u64,
+        blake3: blake3::hash(contents.as_bytes()).to_string(),
+    };
+    let provider = ProviderConfig {
+        base_url: Url::parse(&format!("{}/v1", server.uri())).expect("provider URL should parse"),
+        api_key: FAKE_SECRET.to_owned(),
+        model: MODEL.to_owned(),
+        parallelism: NonZeroUsize::new(4).expect("parallelism should be non-zero"),
+    };
+    let metadata = current_file_header_metadata(&source, &provider, DEFAULT_FILE_SUMMARY_PROMPT);
+
+    render_file_header(&metadata, SUMMARY_BODY)
+}
+
+fn front_matter(rendered: &str) -> &str {
+    let rest = rendered
+        .strip_prefix("---\n")
+        .expect("rendered header should start with front matter");
+    let end = rest
+        .find("\n---\n")
+        .expect("rendered header should close front matter");
+    &rest[..end]
+}

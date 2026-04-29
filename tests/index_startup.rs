@@ -61,10 +61,18 @@ fn index_with_valid_default_config_reports_project_root_without_claiming_indexin
         "empty project should report zero completed provider summaries: {stdout}"
     );
     assert!(
-        stdout.contains("leaf-header and directory-index phases not run in S03"),
-        "stdout should avoid claiming generated-output phases: {stdout}"
+        stdout.contains("leaf headers generated: 0"),
+        "empty project should report zero generated leaf headers: {stdout}"
     );
-    for forbidden in ["provider call", "generated", "indexed"] {
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 0"),
+        "empty project should report zero unchanged skips: {stdout}"
+    );
+    assert!(
+        stdout.contains("directory-index phase not run in S04"),
+        "stdout should avoid claiming directory-index generation: {stdout}"
+    );
+    for forbidden in ["provider call", "indexed"] {
         assert!(
             !stdout.to_lowercase().contains(forbidden),
             "startup output must not claim future work `{forbidden}`: {stdout}"
@@ -144,8 +152,12 @@ async fn index_with_valid_config_reports_discovered_source_count_without_listing
         "stdout should report provider completed count: {stdout}"
     );
     assert!(
-        stdout.contains("leaf-header and directory-index phases not run in S03"),
-        "stdout should avoid claiming generated-output phases: {stdout}"
+        stdout.contains("leaf headers generated: 3"),
+        "stdout should report generated leaf headers: {stdout}"
+    );
+    assert!(
+        stdout.contains("leaf headers skipped unchanged: 0"),
+        "stdout should report unchanged leaf-header skips: {stdout}"
     );
     for forbidden in [
         FAKE_SECRET,
