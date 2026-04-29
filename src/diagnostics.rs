@@ -50,8 +50,11 @@ where
 
 #[derive(Debug, Error)]
 pub enum KuusiError {
-    #[error("kuusi index startup is not implemented yet; configuration loading will be wired in a later task")]
-    IndexStartupPending,
+    #[error("failed to resolve current directory after configuration loaded: {source}")]
+    ProjectRootUnavailable {
+        #[source]
+        source: std::io::Error,
+    },
     #[error("configuration file not found at {path}")]
     ConfigNotFound { path: PathBuf },
     #[error("failed to read configuration file at {path}: {source}")]
